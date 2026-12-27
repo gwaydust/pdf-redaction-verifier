@@ -27,6 +27,18 @@ export const DUMMY_TOKENS = [
   'CONFIDENTIAL-TOKEN-99',
 ];
 
+export const DUMMY_ARABIC_BASE_TOKEN = '\u0645\u062B\u0627\u0644'; // "مثال" ("Example")
+export const DUMMY_ARABIC_PRESENTATION_FORM = '\uFEE3\uFE9C\uFE8E\uFEDD'; // U+FE70-U+FEFF shaped forms
+export const DUMMY_BIDI_OBFUSCATED_TOKEN = 'CONFIDENTIAL\u200E-\u202ETOKEN-99';
+
+function encodeUtf16BeHex(str) {
+  let hex = 'FEFF';
+  for (let i = 0; i < str.length; i++) {
+    hex += str.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+  }
+  return hex;
+}
+
 /**
  * Assemble a deterministic, spec-compliant PDF 1.4 Buffer with exact xref byte offsets.
  *
@@ -289,6 +301,161 @@ function generateFlattenedRedactedPdf() {
   return buildPdf(objects, { rootObjNum: 1 });
 }
 
+/**
+ * 4. fixture-incremental-save.pdf
+ *    Two-revision PDF (%%EOF=2, startxref=2) where Revision 1 contains a dummy token
+ *    (`CONFIDENTIAL-TOKEN-99`) and Revision 2 appends a clean replacement stream for obj 5.
+ *    `pdftotext` only renders Revision 2, while raw/pure-JS inspection catches Revision 1.
+ */
+export function generateIncrementalSavePdf() {
+  const rev1Content = [
+    'BT',
+    '/F1 12 Tf',
+    '72 720 Td',
+    '(SYNTHETIC REVISION 1 - CONFIDENTIAL-TOKEN-99) Tj',
+    'ET',
+    '',
+  ].join('\n');
+
+  const rev1Objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    makeStreamObject([], rev1Content, { compress: true }),
+  ];
+
+  const rev1Buf = buildPdf(rev1Objects, { rootObjNum: 1 });
+  const rev1Str = rev1Buf.toString('latin1');
+  const prevMatch = rev1Str.match(/startxref\n(\d+)\n%%EOF/);
+  const prevXrefOffset = Number.parseInt(prevMatch[1], 10);
+
+  // Append Revision 2 superseding object 5 with clean content (no CONFIDENTIAL-TOKEN-99)
+  const rev2Content = [
+    'BT',
+    '/F1 12 Tf',
+    '72 720 Td',
+    '(SYNTHETIC REVISION 2 - CLEAN) Tj',
+    'ET',
+    '',
+  ].join('\n');
+
+  const chunks = [rev1Buf];
+  let offset = rev1Buf.length;
+  const push = (part) => {
+    const buf = Buffer.isBuffer(part) ? part : Buffer.from(part, 'latin1');
+    chunks.push(buf);
+    offset += buf.length;
+  };
+
+  const rev2Obj5Offset = offset;
+  push('5 0 obj\n');
+  push(makeStreamObject([], rev2Content, { compress: true }));
+  push('\nendobj\n');
+
+  const rev2XrefOffset = offset;
+  push('xref\n5 1\n');
+  push(`${String(rev2Obj5Offset).padStart(10, '0')} 00000 n \n`);
+  push(
+    `trailer\n<< /Size 6 /Root 1 0 R /Prev ${prevXrefOffset} >>\nstartxref\n${rev2XrefOffset}\n%%EOF\n`
+  );
+
+  return Buffer.concat(chunks);
+}
+
+/**
+ * 5. fixture-embedded-attachment.pdf
+ *    Clean page with an embedded file attachment (`/EmbeddedFiles` + `/Filespec`).
+ */
+export function generateEmbeddedAttachmentPdf() {
+  const objects = [
+    // 1: Catalog referencing /EmbeddedFiles name tree
+    '<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 6 0 R >> >>',
+    // 2: Pages
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    // 3: Page 1
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>',
+    // 4: Clean empty content stream
+    makeStreamObject([], 'q\nQ\n', { compress: false }),
+    // 5: EmbeddedFile stream
+    makeStreamObject(
+      ['/Type /EmbeddedFile', '/Subtype /text#2Fplain'],
+      'Synthetic dummy attachment content (zero real PII).\n',
+      { compress: true }
+    ),
+    // 6: /EmbeddedFiles Names tree
+    '<< /Names [(dummy-attachment.txt) 7 0 R] >>',
+    // 7: /Filespec referencing embedded file stream
+    '<< /Type /Filespec /F (dummy-attachment.txt) /UF (dummy-attachment.txt) /EF << /F 5 0 R >> >>',
+  ];
+
+  return buildPdf(objects, { rootObjNum: 1 });
+}
+
+/**
+ * 6. fixture-ocg-layer.pdf
+ *    Clean page with Optional Content Groups (`/OCProperties` + `/OCGs` + `/Type /OCG`).
+ */
+export function generateOcgLayerPdf() {
+  const contentStream = '/OC /OC1 BDC\nq\n0 0 0 rg\n72 700 100 12 re f\nQ\nEMC\n';
+  const objects = [
+    // 1: Catalog with /OCProperties and /OCGs
+    '<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /BaseState /OFF /OFF [5 0 R] >> >> >>',
+    // 2: Pages
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    // 3: Page 1 referencing OC1 property
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Properties << /OC1 5 0 R >> >> /Contents 4 0 R >>',
+    // 4: Content stream with marked optional content
+    makeStreamObject([], contentStream, { compress: false }),
+    // 5: Optional Content Group object
+    '<< /Type /OCG /Name (Synthetic Hidden Layer) >>',
+  ];
+
+  return buildPdf(objects, { rootObjNum: 1 });
+}
+
+/**
+ * 7. fixture-unicode-bidi-arabic.pdf
+ *    Contains a synthetic Arabic dummy word stored in Arabic Presentation Forms-B (U+FE70-U+FEFF)
+ *    plus a dummy token obfuscated with invisible BiDi control characters (\u200E, \u202E).
+ */
+export function generateUnicodeBidiArabicPdf() {
+  const arabicHex = encodeUtf16BeHex(DUMMY_ARABIC_PRESENTATION_FORM);
+  const bidiHex = encodeUtf16BeHex(DUMMY_BIDI_OBFUSCATED_TOKEN);
+  const xmpXml = Buffer.from(
+    [
+      '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+      '<x:xmpmeta xmlns:x="adobe:ns:meta/">',
+      '  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+      '    <rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">',
+      `      <dc:description><rdf:Alt><rdf:li xml:lang="x-default">${DUMMY_ARABIC_PRESENTATION_FORM} / ${DUMMY_BIDI_OBFUSCATED_TOKEN}</rdf:li></rdf:Alt></dc:description>`,
+      '    </rdf:Description>',
+      '  </rdf:RDF>',
+      '</x:xmpmeta>',
+      '<?xpacket end="w"?>',
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+
+  const objects = [
+    // 1: Catalog with XMP metadata
+    '<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R >>',
+    // 2: Pages
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    // 3: Page 1 with clean body and UTF-16BE annotation
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R /Annots [5 0 R] >>',
+    // 4: Clean content stream
+    makeStreamObject([], 'q\nQ\n', { compress: false }),
+    // 5: Annotation with UTF-16BE shaped Arabic presentation forms + BiDi-wrapped token
+    `<< /Type /Annot /Subtype /Text /Rect [72 700 92 720] /T <${arabicHex}> /Contents <${bidiHex}> >>`,
+    // 6: UTF-8 XMP stream
+    makeStreamObject(['/Type /Metadata', '/Subtype /XML'], xmpXml, { compress: false }),
+  ];
+
+  return buildPdf(objects, { rootObjNum: 1 });
+}
+
 export function generateAllFixtures(targetDir = FIXTURES_DIR) {
   mkdirSync(targetDir, { recursive: true });
 
@@ -296,6 +463,10 @@ export function generateAllFixtures(targetDir = FIXTURES_DIR) {
     unredacted: join(targetDir, 'fixture-unredacted.pdf'),
     fakeBlackbox: join(targetDir, 'fixture-fake-blackbox-overlay.pdf'),
     flattened: join(targetDir, 'fixture-flattened-redacted.pdf'),
+    incrementalSave: join(targetDir, 'fixture-incremental-save.pdf'),
+    embeddedAttachment: join(targetDir, 'fixture-embedded-attachment.pdf'),
+    ocgLayer: join(targetDir, 'fixture-ocg-layer.pdf'),
+    unicodeBidiArabic: join(targetDir, 'fixture-unicode-bidi-arabic.pdf'),
     tokensJson: join(targetDir, 'tokens.json'),
     tokensTxt: join(targetDir, 'tokens.txt'),
   };
@@ -303,6 +474,10 @@ export function generateAllFixtures(targetDir = FIXTURES_DIR) {
   writeFileSync(files.unredacted, generateUnredactedPdf());
   writeFileSync(files.fakeBlackbox, generateFakeBlackboxOverlayPdf());
   writeFileSync(files.flattened, generateFlattenedRedactedPdf());
+  writeFileSync(files.incrementalSave, generateIncrementalSavePdf());
+  writeFileSync(files.embeddedAttachment, generateEmbeddedAttachmentPdf());
+  writeFileSync(files.ocgLayer, generateOcgLayerPdf());
+  writeFileSync(files.unicodeBidiArabic, generateUnicodeBidiArabicPdf());
 
   writeFileSync(
     files.tokensJson,

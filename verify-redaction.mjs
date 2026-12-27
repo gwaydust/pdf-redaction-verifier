@@ -17,17 +17,18 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { inspectPdfBuffer } from './lib/pdf-inspector.mjs';
-import { runPdftotext, runQpdf } from './lib/external-engines.mjs';
+import { inspectPdfBuffer, STRIPPED_CODE_POINTS } from './lib/pdf-inspector.mjs';
+import { runPdfdetach, runPdftotext, runQpdf } from './lib/external-engines.mjs';
 import { formatJson, formatMarkdown, formatTerminal } from './lib/formatters.mjs';
 
 export const TOOL_NAME = 'pdf-redaction-verifier';
-export const TOOL_VERSION = '1.0.0';
-export const SCHEMA_VERSION = '1.0.0';
+export const TOOL_VERSION = '1.1.0';
+export const SCHEMA_VERSION = '1.1.0';
 
 const LIMITATIONS = [
-  'This harness verifies extractable text layers, decompressed PDF streams, annotations, and metadata — it does NOT perform OCR or visual pixel inspection.',
+  'This harness verifies extractable text layers, decompressed PDF streams, incremental revisions, attachments, optional content layers, annotations, and metadata — it does NOT perform OCR or visual pixel inspection.',
   'Always visually inspect every page of a redacted PDF to confirm black redaction bars fully cover rendered pixels, scanned imagery, stamps, and handwritten notes.',
+  'Right-to-left (RTL) scripts (e.g., Arabic, Hebrew) stored in reversed visual glyph order rather than logical Unicode order may not match logical query tokens; we intentionally avoid automatic string-reversal heuristics to prevent false positives on short tokens.',
 ];
 
 const INSTALL_HINT =
@@ -149,6 +150,71 @@ function mergeMetadata(jsMeta, qpdfMeta) {
 }
 
 /**
+ * Merge attachment findings from external pdfdetach, qpdf QDF inspection, and pure-JS inspection.
+ */
+function mergeAttachments(jsAtt, qpdfAtt, pdfdetachRes) {
+  const seen = new Set();
+  const names = [];
+  const addNames = (list) => {
+    for (const raw of list || []) {
+      const val = String(raw || '').trim();
+      if (!val || seen.has(val)) continue;
+      seen.add(val);
+      names.push(val);
+    }
+  };
+
+  if (pdfdetachRes.status === 'VERIFIED') {
+    addNames(pdfdetachRes.names);
+  }
+  if (qpdfAtt) {
+    addNames(qpdfAtt.names);
+  }
+  if (jsAtt) {
+    addNames(jsAtt.names);
+  }
+
+  const pdfdetachCount =
+    pdfdetachRes.status === 'VERIFIED' && typeof pdfdetachRes.count === 'number'
+      ? pdfdetachRes.count
+      : 0;
+  const qpdfCount = qpdfAtt ? qpdfAtt.count || 0 : 0;
+  const jsCount = jsAtt ? jsAtt.count || 0 : 0;
+  const count = Math.max(pdfdetachCount, qpdfCount, jsCount, names.length);
+  const detected = Boolean(
+    count > 0 ||
+      (jsAtt && jsAtt.detected) ||
+      (qpdfAtt && qpdfAtt.detected) ||
+      pdfdetachCount > 0
+  );
+
+  return {
+    detected,
+    count,
+    names,
+    externalPdfdetachStatus: pdfdetachRes.status,
+  };
+}
+
+/**
+ * Merge Optional Content Group (OCG) layer markers from pure-JS and qpdf QDF inspections.
+ */
+function mergeOptionalContentLayers(jsOcg, qpdfOcg) {
+  const seen = new Set();
+  const markersFound = [];
+  for (const marker of [...(jsOcg?.markersFound || []), ...(qpdfOcg?.markersFound || [])]) {
+    if (!seen.has(marker)) {
+      seen.add(marker);
+      markersFound.push(marker);
+    }
+  }
+  return {
+    detected: Boolean(jsOcg?.detected || qpdfOcg?.detected || markersFound.length > 0),
+    markersFound,
+  };
+}
+
+/**
  * Core verification entry point.
  */
 export function verifyPdf(pdfPath, options = {}) {
@@ -169,9 +235,14 @@ export function verifyPdf(pdfPath, options = {}) {
 
   const sha256 = createHash('sha256').update(pdfBuffer).digest('hex');
   const tokens = dedupeTokens(options.tokens || []);
+  const strict = Boolean(options.strict);
   const policy = {
-    failOnMetadata: Boolean(options.failOnMetadata),
+    strict,
+    failOnMetadata: Boolean(options.failOnMetadata || strict),
     failOnText: Boolean(options.failOnText),
+    failOnIncremental: Boolean(options.failOnIncremental || strict),
+    failOnAttachments: Boolean(options.failOnAttachments || strict),
+    failOnOcg: Boolean(options.failOnOcg || strict),
     requireExternal: Boolean(options.requireExternal),
     builtinPatterns: Boolean(options.builtinPatterns),
     inspectOnly: Boolean(options.inspectOnly),
@@ -186,6 +257,7 @@ export function verifyPdf(pdfPath, options = {}) {
     tokens,
     builtinPatterns: policy.builtinPatterns,
   });
+  const pdfdetachRes = runPdfdetach(absPath);
   const pureJsRes = inspectPdfBuffer(pdfBuffer, {
     tokens,
     builtinPatterns: policy.builtinPatterns,
@@ -210,6 +282,14 @@ export function verifyPdf(pdfPath, options = {}) {
     for (const qw of qpdfRes.warnings) {
       warnings.push(qw);
     }
+  }
+
+  if (pdfdetachRes.status === 'NOT_INSTALLED') {
+    warnings.push(
+      `pdfdetach is NOT installed on PATH (status: NOT_INSTALLED). External embedded-attachment enumeration did not run; fallback_pure_js structural attachment detection ran instead. ${INSTALL_HINT}`
+    );
+  } else if (pdfdetachRes.status === 'ERROR') {
+    warnings.push(`pdfdetach encountered an error: ${pdfdetachRes.error}`);
   }
 
   if (pureJsRes.encrypted) {
@@ -249,6 +329,22 @@ export function verifyPdf(pdfPath, options = {}) {
     pureJsRes.metadata,
     qpdfRes.status === 'VERIFIED' ? qpdfRes.metadata : null
   );
+  const incrementalUpdates = pureJsRes.incrementalUpdates;
+  const attachments = mergeAttachments(
+    pureJsRes.attachments,
+    qpdfRes.status === 'VERIFIED' ? qpdfRes.attachments : null,
+    pdfdetachRes
+  );
+  const optionalContentLayers = mergeOptionalContentLayers(
+    pureJsRes.optionalContentLayers,
+    qpdfRes.status === 'VERIFIED' ? qpdfRes.optionalContentLayers : null
+  );
+  const comparisonConfig = {
+    unicodeNormalization: 'NFKC',
+    strippedBidiAndZeroWidthChars: true,
+    strippedCodePoints: [...STRIPPED_CODE_POINTS],
+    tokensCheckedCount: tokens.length,
+  };
 
   // Aggregate per-token findings across all engines
   const tokenChecks = tokens.map((token) => {
@@ -321,6 +417,9 @@ export function verifyPdf(pdfPath, options = {}) {
   if (qpdfRes.status === 'ERROR') {
     externalEngineErrors.push(`external_qpdf error: ${qpdfRes.error || 'unknown error'}`);
   }
+  if (pdfdetachRes.status === 'ERROR') {
+    externalEngineErrors.push(`external_pdfdetach error: ${pdfdetachRes.error || 'unknown error'}`);
+  }
 
   const pureJsUndecodedReasons = [];
   if (pureJsRes.unsupportedFilters.length > 0) {
@@ -363,6 +462,21 @@ export function verifyPdf(pdfPath, options = {}) {
   if (policy.failOnText && maxExtractableBytes > 0) {
     failReasons.push(`${maxExtractableBytes} extractable text byte(s) remain`);
   }
+  if (policy.failOnIncremental && incrementalUpdates.detected) {
+    failReasons.push(
+      `incremental saves / multiple revisions detected (%%EOF=${incrementalUpdates.eofCount}, startxref=${incrementalUpdates.startxrefCount})`
+    );
+  }
+  if (policy.failOnAttachments && attachments.detected) {
+    const namesDetail =
+      attachments.names.length > 0 ? `: ${attachments.names.join(', ')}` : '';
+    failReasons.push(`embedded attachment(s) detected (count=${attachments.count}${namesDetail})`);
+  }
+  if (policy.failOnOcg && optionalContentLayers.detected) {
+    failReasons.push(
+      `optional content layers (OCG) detected (${optionalContentLayers.markersFound.join(', ')})`
+    );
+  }
 
   let verdict = 'PASS';
   let exitCode = 0;
@@ -397,7 +511,12 @@ export function verifyPdf(pdfPath, options = {}) {
   } else if (
     tokens.length === 0 &&
     !policy.builtinPatterns &&
-    (policy.inspectOnly || maxExtractableBytes > 0 || hasSensitiveMetadata)
+    (policy.inspectOnly ||
+      maxExtractableBytes > 0 ||
+      hasSensitiveMetadata ||
+      incrementalUpdates.detected ||
+      attachments.detected ||
+      optionalContentLayers.detected)
   ) {
     verdict = 'INSPECTED';
     exitCode = 0;
@@ -455,6 +574,13 @@ export function verifyPdf(pdfPath, options = {}) {
         warnings: qpdfRes.warnings || [],
         error: qpdfRes.error,
       },
+      external_pdfdetach: {
+        status: pdfdetachRes.status,
+        version: pdfdetachRes.version,
+        attachmentsCount: pdfdetachRes.count,
+        attachmentNames: pdfdetachRes.names,
+        error: pdfdetachRes.error,
+      },
       fallback_pure_js: {
         status: pureJsRes.incomplete ? 'INCOMPLETE' : 'VERIFIED',
         version: `node ${process.version} (built-in zlib)`,
@@ -478,6 +604,10 @@ export function verifyPdf(pdfPath, options = {}) {
     },
     tokenChecks,
     patternChecks,
+    comparisonConfig,
+    incrementalUpdates,
+    attachments,
+    optionalContentLayers,
     metadata,
     warnings,
     limitations: LIMITATIONS,
@@ -494,24 +624,29 @@ Usage:
   node verify-redaction.mjs <file.pdf> [options]
 
 Options:
-  -f, --file <path>         PDF file to verify (or pass as positional argument)
-  -t, --token <text>        Repeatable literal sensitive token to search for
-      --tokens <csv>        Comma-separated list of literal sensitive tokens
-      --tokens-file <path>  JSON array / { "tokens": [...] } or newline-delimited file
-      --builtin-patterns    Also scan for built-in US SSN, email, and US phone patterns
-      --fail-on-metadata    Exit 1 if sensitive /Info keys or XMP metadata survive
-      --fail-on-text        Exit 1 if any extractable text (> 0 bytes) survives
-      --require-external    Exit 2 unless both pdftotext and qpdf run successfully
-      --inspect-only        Run structural/metadata inspection without tokens (verdict: INSPECTED)
-      --format <type>       Stdout format: text (default), md, or json
-      --json-out <path>     Write full JSON report to path
-      --md-out <path>       Write full Markdown report to path
-  -v, --version             Print tool version
-  -h, --help                Show this help text
+  -f, --file <path>          PDF file to verify (or pass as positional argument)
+  -t, --token <text>         Repeatable literal sensitive token to search for
+      --tokens <csv>         Comma-separated list of literal sensitive tokens
+      --tokens-file <path>   JSON array / { "tokens": [...] } or newline-delimited file
+      --builtin-patterns     Also scan for built-in US SSN, email, and US phone patterns
+      --fail-on-metadata     Exit 1 if sensitive /Info keys or XMP metadata survive
+      --fail-on-text         Exit 1 if any extractable text (> 0 bytes) survives
+      --fail-on-incremental  Exit 1 if multiple revisions (%%EOF > 1 or startxref > 1) are detected
+      --fail-on-attachments  Exit 1 if embedded file attachments are detected
+      --fail-on-ocg          Exit 1 if Optional Content Groups (hidden layers) are detected
+      --strict               Alias enabling --fail-on-metadata, --fail-on-incremental,
+                             --fail-on-attachments, and --fail-on-ocg (does NOT enable --fail-on-text)
+      --require-external     Exit 2 unless both pdftotext and qpdf run successfully
+      --inspect-only         Run structural/metadata inspection without tokens (verdict: INSPECTED)
+      --format <type>        Stdout format: text (default), md, or json
+      --json-out <path>      Write full JSON report to path
+      --md-out <path>        Write full Markdown report to path
+  -v, --version              Print tool version
+  -h, --help                 Show this help text
 
 Exit codes:
   0  PASS / INSPECTED — zero leaks detected (or --inspect-only completed cleanly)
-  1  FAIL             — one or more leaks detected (or enabled metadata/text/pattern policy failed)
+  1  FAIL             — one or more leaks detected (or enabled metadata/text/incremental/attachment/ocg/pattern policy failed)
   2  ERROR            — invalid arguments, missing/corrupt/encrypted PDF, undecoded stream filter without qpdf, external engine error, or unmet --require-external
 `);
 }
@@ -524,6 +659,10 @@ function parseArgs(argv) {
     builtinPatterns: false,
     failOnMetadata: false,
     failOnText: false,
+    failOnIncremental: false,
+    failOnAttachments: false,
+    failOnOcg: false,
+    strict: false,
     requireExternal: false,
     inspectOnly: false,
     format: 'text',
@@ -577,6 +716,22 @@ function parseArgs(argv) {
         break;
       case '--fail-on-text':
         opts.failOnText = true;
+        break;
+      case '--fail-on-incremental':
+        opts.failOnIncremental = true;
+        break;
+      case '--fail-on-attachments':
+        opts.failOnAttachments = true;
+        break;
+      case '--fail-on-ocg':
+        opts.failOnOcg = true;
+        break;
+      case '--strict':
+        opts.strict = true;
+        opts.failOnMetadata = true;
+        opts.failOnIncremental = true;
+        opts.failOnAttachments = true;
+        opts.failOnOcg = true;
         break;
       case '--require-external':
         opts.requireExternal = true;
@@ -659,10 +814,14 @@ export function runCli(argv = process.argv.slice(2)) {
     !opts.builtinPatterns &&
     !opts.failOnMetadata &&
     !opts.failOnText &&
+    !opts.failOnIncremental &&
+    !opts.failOnAttachments &&
+    !opts.failOnOcg &&
+    !opts.strict &&
     !opts.inspectOnly
   ) {
     process.stderr.write(
-      'Error: Provide at least one sensitive token (--token, --tokens, or --tokens-file), or pass --builtin-patterns / --fail-on-metadata / --fail-on-text / --inspect-only.\n'
+      'Error: Provide at least one sensitive token (--token, --tokens, or --tokens-file), or pass --builtin-patterns / --fail-on-metadata / --fail-on-text / --fail-on-incremental / --fail-on-attachments / --fail-on-ocg / --strict / --inspect-only.\n'
     );
     return 2;
   }
@@ -674,6 +833,10 @@ export function runCli(argv = process.argv.slice(2)) {
       builtinPatterns: opts.builtinPatterns,
       failOnMetadata: opts.failOnMetadata,
       failOnText: opts.failOnText,
+      failOnIncremental: opts.failOnIncremental,
+      failOnAttachments: opts.failOnAttachments,
+      failOnOcg: opts.failOnOcg,
+      strict: opts.strict,
       requireExternal: opts.requireExternal,
       inspectOnly: opts.inspectOnly,
     });

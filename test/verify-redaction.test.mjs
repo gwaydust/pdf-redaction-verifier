@@ -19,10 +19,22 @@ import {
   decodeAsciiHexStream,
   decodePdfHexString,
   decodePdfLiteralString,
+  detectAttachments,
+  detectIncrementalUpdates,
+  detectOptionalContentLayers,
   extractTextFromContentStream,
+  findTokenMatches,
   inspectPdfBuffer,
+  normalizeForMatching,
 } from '../lib/pdf-inspector.mjs';
-import { DUMMY_TOKENS, generateAllFixtures } from '../scripts/generate-fixtures.mjs';
+import { parsePdfdetachListOutput } from '../lib/external-engines.mjs';
+import {
+  DUMMY_ARABIC_BASE_TOKEN,
+  DUMMY_ARABIC_PRESENTATION_FORM,
+  DUMMY_BIDI_OBFUSCATED_TOKEN,
+  DUMMY_TOKENS,
+  generateAllFixtures,
+} from '../scripts/generate-fixtures.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, '..');
@@ -32,6 +44,10 @@ const FIXTURES = join(ROOT, 'fixtures');
 const UNREDACTED_PDF = join(FIXTURES, 'fixture-unredacted.pdf');
 const FAKE_BLACKBOX_PDF = join(FIXTURES, 'fixture-fake-blackbox-overlay.pdf');
 const FLATTENED_PDF = join(FIXTURES, 'fixture-flattened-redacted.pdf');
+const INCREMENTAL_PDF = join(FIXTURES, 'fixture-incremental-save.pdf');
+const ATTACHMENT_PDF = join(FIXTURES, 'fixture-embedded-attachment.pdf');
+const OCG_PDF = join(FIXTURES, 'fixture-ocg-layer.pdf');
+const UNICODE_BIDI_PDF = join(FIXTURES, 'fixture-unicode-bidi-arabic.pdf');
 const TOKENS_JSON = join(FIXTURES, 'tokens.json');
 const TOKENS_TXT = join(FIXTURES, 'tokens.txt');
 
@@ -185,6 +201,9 @@ describe('PDF Redaction Verifier — End-to-End Fixtures', () => {
       TOKENS_JSON,
       '--fail-on-metadata',
       '--fail-on-text',
+      '--fail-on-incremental',
+      '--fail-on-attachments',
+      '--fail-on-ocg',
       '--builtin-patterns',
       '--format',
       'json',
@@ -199,6 +218,17 @@ describe('PDF Redaction Verifier — End-to-End Fixtures', () => {
     assert.equal(report.metadata.sensitiveInfoKeyNames.length, 0);
     assert.equal(report.metadata.xmpPresent, false);
     assert.equal(report.metadata.annotationCount, 0);
+    assert.equal(report.incrementalUpdates.detected, false);
+    assert.equal(report.incrementalUpdates.eofCount, 1);
+    assert.equal(report.incrementalUpdates.startxrefCount, 1);
+    assert.equal(report.attachments.detected, false);
+    assert.equal(report.attachments.count, 0);
+    assert.deepEqual(report.attachments.names, []);
+    assert.equal(report.optionalContentLayers.detected, false);
+    assert.deepEqual(report.optionalContentLayers.markersFound, []);
+    assert.equal(report.comparisonConfig.unicodeNormalization, 'NFKC');
+    assert.equal(report.comparisonConfig.strippedBidiAndZeroWidthChars, true);
+    assert.equal(report.comparisonConfig.tokensCheckedCount, DUMMY_TOKENS.length);
     assert.equal(report.engines.fallback_pure_js.extractableBytes, 0);
     assert.equal(report.engines.fallback_pure_js.imageStreamsSkipped, 1);
 
@@ -206,6 +236,25 @@ describe('PDF Redaction Verifier — End-to-End Fixtures', () => {
       assert.equal(report.engines.external_pdftotext.extractableBytes, 0);
       assert.equal(report.engines.external_pdftotext.matchedTokens.length, 0);
     }
+
+    // Also verify --strict passes on fixture-flattened-redacted.pdf
+    const strictRes = runCli([
+      FLATTENED_PDF,
+      '--tokens-file',
+      TOKENS_JSON,
+      '--strict',
+      '--format',
+      'json',
+    ]);
+    assert.equal(strictRes.status, 0);
+    const strictReport = JSON.parse(strictRes.stdout);
+    assert.equal(strictReport.verdict, 'PASS');
+    assert.equal(strictReport.policy.strict, true);
+    assert.equal(strictReport.policy.failOnMetadata, true);
+    assert.equal(strictReport.policy.failOnIncremental, true);
+    assert.equal(strictReport.policy.failOnAttachments, true);
+    assert.equal(strictReport.policy.failOnOcg, true);
+    assert.equal(strictReport.policy.failOnText, false);
   });
 });
 
@@ -395,6 +444,10 @@ describe('Pure-JS Inspector Unit Tests & Determinism', () => {
       assert.deepEqual(readFileSync(generated.unredacted), readFileSync(UNREDACTED_PDF));
       assert.deepEqual(readFileSync(generated.fakeBlackbox), readFileSync(FAKE_BLACKBOX_PDF));
       assert.deepEqual(readFileSync(generated.flattened), readFileSync(FLATTENED_PDF));
+      assert.deepEqual(readFileSync(generated.incrementalSave), readFileSync(INCREMENTAL_PDF));
+      assert.deepEqual(readFileSync(generated.embeddedAttachment), readFileSync(ATTACHMENT_PDF));
+      assert.deepEqual(readFileSync(generated.ocgLayer), readFileSync(OCG_PDF));
+      assert.deepEqual(readFileSync(generated.unicodeBidiArabic), readFileSync(UNICODE_BIDI_PDF));
     });
   });
 });
@@ -626,5 +679,229 @@ describe('Security & Fail-Closed Regression Tests', () => {
     assert.equal(textRes.status, 0);
     assert.ok(textRes.stdout.includes('VERDICT: INSPECTED'));
     assert.equal(textRes.stdout.includes('VERDICT: PASS'), false);
+  });
+});
+
+describe('v1.1.0 Community Hardening — Incremental Saves, Attachments, OCG, NFKC/BiDi & --strict', () => {
+  it('detects incremental saves (%%EOF >= 2, startxref >= 2), catches Rev 1 token leaks, and enforces --fail-on-incremental', () => {
+    // 1. Dummy token surviving in Revision 1 MUST fail (exit 1) even though Revision 2 is clean
+    const leakRes = runCli([
+      INCREMENTAL_PDF,
+      '--token',
+      'CONFIDENTIAL-TOKEN-99',
+      '--format',
+      'json',
+    ]);
+    assert.equal(leakRes.status, 1, `Expected exit 1 on Rev 1 leak, got ${leakRes.status}`);
+    const leakReport = JSON.parse(leakRes.stdout);
+    assert.equal(leakReport.verdict, 'FAIL');
+    assert.equal(leakReport.incrementalUpdates.detected, true);
+    assert.ok(leakReport.incrementalUpdates.eofCount >= 2);
+    assert.ok(leakReport.incrementalUpdates.startxrefCount >= 2);
+    assert.equal(leakReport.tokenChecks[0].status, 'LEAKED');
+
+    // 2. With benign non-matching token and NO --fail-on-incremental -> PASS (exit 0) but reports incrementalUpdates
+    const benignRes = runCli([
+      INCREMENTAL_PDF,
+      '--token',
+      'NON-EXISTENT-SENTINEL-TOKEN',
+      '--format',
+      'json',
+    ]);
+    assert.equal(benignRes.status, 0);
+    const benignReport = JSON.parse(benignRes.stdout);
+    assert.equal(benignReport.verdict, 'PASS');
+    assert.equal(benignReport.incrementalUpdates.detected, true);
+
+    // 3. With benign non-matching token + --fail-on-incremental -> FAIL (exit 1)
+    const policyRes = runCli([
+      INCREMENTAL_PDF,
+      '--token',
+      'NON-EXISTENT-SENTINEL-TOKEN',
+      '--fail-on-incremental',
+      '--format',
+      'json',
+    ]);
+    assert.equal(policyRes.status, 1);
+    const policyReport = JSON.parse(policyRes.stdout);
+    assert.equal(policyReport.verdict, 'FAIL');
+    assert.match(policyReport.summary, /incremental saves/i);
+
+    // 4. Ignores %%EOF / startxref inside binary stream payloads (unit check)
+    const singleRev = detectIncrementalUpdates('trailer\n<< /Size 2 >>\nstartxref\n100\n%%EOF\n');
+    assert.equal(singleRev.detected, false);
+    assert.equal(singleRev.eofCount, 1);
+    assert.equal(singleRev.startxrefCount, 1);
+  });
+
+  it('detects embedded attachments (/EmbeddedFiles + /Filespec), parses pdfdetach output, and enforces --fail-on-attachments', () => {
+    const res = runCli([
+      ATTACHMENT_PDF,
+      '--token',
+      'NON-EXISTENT-SENTINEL-TOKEN',
+      '--fail-on-attachments',
+      '--format',
+      'json',
+    ]);
+    assert.equal(res.status, 1, `Expected exit 1 on --fail-on-attachments, got ${res.status}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.verdict, 'FAIL');
+    assert.equal(report.attachments.detected, true);
+    assert.ok(report.attachments.count >= 1);
+    assert.ok(report.attachments.names.includes('dummy-attachment.txt'));
+    assert.ok(
+      ['VERIFIED', 'NOT_INSTALLED', 'ERROR'].includes(report.attachments.externalPdfdetachStatus)
+    );
+    assert.match(report.summary, /embedded attachment/i);
+
+    // Pure-JS-only mode must also detect attachment and report pdfdetach NOT_INSTALLED
+    const pureRes = runCli(
+      [ATTACHMENT_PDF, '--fail-on-attachments', '--format', 'json'],
+      pureJsOnlyEnv()
+    );
+    assert.equal(pureRes.status, 1);
+    const pureReport = JSON.parse(pureRes.stdout);
+    assert.equal(pureReport.attachments.detected, true);
+    assert.ok(pureReport.attachments.names.includes('dummy-attachment.txt'));
+    assert.equal(pureReport.attachments.externalPdfdetachStatus, 'NOT_INSTALLED');
+
+    // Unit test pdfdetach -list parser
+    const parsedZero = parsePdfdetachListOutput('0 embedded files\n');
+    assert.equal(parsedZero.count, 0);
+    assert.deepEqual(parsedZero.names, []);
+
+    const parsedTwo = parsePdfdetachListOutput(
+      '2 embedded files\n1: dummy-attachment.txt\n2: report final.csv\n'
+    );
+    assert.equal(parsedTwo.count, 2);
+    assert.deepEqual(parsedTwo.names, ['dummy-attachment.txt', 'report final.csv']);
+
+    // Unit test /FileAttachment annotation detection
+    const annotAtt = detectAttachments(
+      '<< /Type /Annot /Subtype /FileAttachment /T (secret-note.txt) /FS 9 0 R >>'
+    );
+    assert.equal(annotAtt.detected, true);
+    assert.ok(annotAtt.names.includes('secret-note.txt'));
+  });
+
+  it('detects Optional Content Groups (/OCProperties + /OCGs) and enforces --fail-on-ocg', () => {
+    const res = runCli([
+      OCG_PDF,
+      '--token',
+      'NON-EXISTENT-SENTINEL-TOKEN',
+      '--fail-on-ocg',
+      '--format',
+      'json',
+    ]);
+    assert.equal(res.status, 1, `Expected exit 1 on --fail-on-ocg, got ${res.status}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.verdict, 'FAIL');
+    assert.equal(report.optionalContentLayers.detected, true);
+    assert.ok(report.optionalContentLayers.markersFound.includes('/OCProperties'));
+    assert.ok(report.optionalContentLayers.markersFound.includes('/OCGs'));
+    assert.match(report.summary, /optional content layers/i);
+
+    const ocgUnit = detectOptionalContentLayers('<< /OCProperties << /OCGs [5 0 R] >> >>');
+    assert.equal(ocgUnit.detected, true);
+    assert.deepEqual(ocgUnit.markersFound, ['/OCProperties', '/OCGs']);
+  });
+
+  it('normalizes Unicode NFKC + strips BiDi/zero-width control characters and records comparisonConfig in JSON and Markdown', () => {
+    // Unit checks for NFKC + BiDi stripping
+    assert.equal(normalizeForMatching(DUMMY_ARABIC_PRESENTATION_FORM), DUMMY_ARABIC_BASE_TOKEN);
+    assert.equal(normalizeForMatching(DUMMY_BIDI_OBFUSCATED_TOKEN), 'CONFIDENTIAL-TOKEN-99');
+    assert.equal(
+      normalizeForMatching('A\u061CB\u200BC\u200FD\u202AE\u202EF\u2066G\u2069H\uFEFFI'),
+      'ABCDEFGHI'
+    );
+    assert.deepEqual(
+      findTokenMatches(`${DUMMY_ARABIC_PRESENTATION_FORM} ${DUMMY_BIDI_OBFUSCATED_TOKEN}`, [
+        DUMMY_ARABIC_BASE_TOKEN,
+        'CONFIDENTIAL-TOKEN-99',
+      ]),
+      [DUMMY_ARABIC_BASE_TOKEN, 'CONFIDENTIAL-TOKEN-99']
+    );
+
+    // End-to-end JSON test against fixture-unicode-bidi-arabic.pdf
+    const jsonRes = runCli([
+      UNICODE_BIDI_PDF,
+      '--token',
+      DUMMY_ARABIC_BASE_TOKEN,
+      '--token',
+      'CONFIDENTIAL-TOKEN-99',
+      '--format',
+      'json',
+    ]);
+    assert.equal(jsonRes.status, 1, `Expected exit 1 on Arabic/BiDi leak, got ${jsonRes.status}`);
+    const report = JSON.parse(jsonRes.stdout);
+    assert.equal(report.verdict, 'FAIL');
+    assert.equal(report.tokenChecks.length, 2);
+    assert.equal(report.tokenChecks[0].status, 'LEAKED');
+    assert.equal(report.tokenChecks[1].status, 'LEAKED');
+    assert.deepEqual(report.comparisonConfig, {
+      unicodeNormalization: 'NFKC',
+      strippedBidiAndZeroWidthChars: true,
+      strippedCodePoints: ['U+061C', 'U+200B-U+200F', 'U+202A-U+202E', 'U+2066-U+2069', 'U+FEFF'],
+      tokensCheckedCount: 2,
+    });
+
+    // End-to-end Markdown test confirms comparisonConfig + structural checks are rendered
+    const mdRes = runCli([
+      UNICODE_BIDI_PDF,
+      '--token',
+      DUMMY_ARABIC_BASE_TOKEN,
+      '--token',
+      'CONFIDENTIAL-TOKEN-99',
+      '--format',
+      'md',
+    ]);
+    assert.equal(mdRes.status, 1);
+    assert.ok(mdRes.stdout.includes('## Comparison & Normalization Config'));
+    assert.ok(mdRes.stdout.includes('`NFKC`'));
+    assert.ok(mdRes.stdout.includes('`U+061C`'));
+    assert.ok(mdRes.stdout.includes('`U+FEFF`'));
+    assert.ok(mdRes.stdout.includes('## Structural Security Checks'));
+  });
+
+  it('--strict fails on incremental, attachments, OCG, and metadata, and passes fixture-flattened-redacted.pdf', () => {
+    const cases = [
+      { name: 'incremental', pdf: INCREMENTAL_PDF, pattern: /incremental saves/i },
+      { name: 'attachments', pdf: ATTACHMENT_PDF, pattern: /embedded attachment/i },
+      { name: 'ocg', pdf: OCG_PDF, pattern: /optional content layers/i },
+      { name: 'metadata', pdf: FAKE_BLACKBOX_PDF, pattern: /sensitive metadata present/i },
+    ];
+
+    for (const tc of cases) {
+      const res = runCli([
+        tc.pdf,
+        '--token',
+        'NON-EXISTENT-SENTINEL-TOKEN',
+        '--strict',
+        '--format',
+        'json',
+      ]);
+      assert.equal(res.status, 1, `Expected --strict to FAIL on ${tc.name}, got ${res.status}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.verdict, 'FAIL');
+      assert.match(report.summary, tc.pattern);
+    }
+
+    const passRes = runCli([
+      FLATTENED_PDF,
+      '--tokens-file',
+      TOKENS_JSON,
+      '--strict',
+      '--format',
+      'json',
+    ]);
+    assert.equal(passRes.status, 0);
+    const passReport = JSON.parse(passRes.stdout);
+    assert.equal(passReport.verdict, 'PASS');
+  });
+
+  it('reports version 1.1.0 via --version', () => {
+    const res = runCli(['--version']);
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout.trim(), 'pdf-redaction-verifier 1.1.0');
   });
 });

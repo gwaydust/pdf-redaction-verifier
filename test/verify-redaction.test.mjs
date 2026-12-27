@@ -26,7 +26,9 @@ import {
   findTokenMatches,
   inspectPdfBuffer,
   normalizeForMatching,
+  stripPdfComments,
 } from '../lib/pdf-inspector.mjs';
+import { formatMarkdown } from '../lib/formatters.mjs';
 import { parsePdfdetachListOutput } from '../lib/external-engines.mjs';
 import {
   DUMMY_ARABIC_BASE_TOKEN,
@@ -903,5 +905,276 @@ describe('v1.1.0 Community Hardening — Incremental Saves, Attachments, OCG, NF
     const res = runCli(['--version']);
     assert.equal(res.status, 0);
     assert.equal(res.stdout.trim(), 'pdf-redaction-verifier 1.1.0');
+  });
+
+  it('resists stream-token comment & multi-line literal string spoofing in incremental saves and FlateDecode streams (PoC 1 & PoC 2)', () => {
+    withTempDir((dir) => {
+      // PoC 1: 2-revision PDF with `% note about stream\n` and multi-line `/Producer (Example stream\nGenerator)`
+      // placed before Rev 1 startxref/%%EOF, plus a FlateDecode stream in Rev 2 so unanchored `stream\n`
+      // would previously swallow Rev 1's `startxref`/`%%EOF` up to Rev 2's `endstream`.
+      const rev1Stream = deflateSync(
+        Buffer.from('BT /F1 12 Tf 72 720 Td (Rev 1 text) Tj ET\n', 'latin1')
+      );
+      const rev1Header = Buffer.concat([
+        Buffer.from(
+          [
+            '%PDF-1.4',
+            '1 0 obj',
+            '<< /Type /Catalog /Pages 2 0 R >>',
+            'endobj',
+            '2 0 obj',
+            '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+            'endobj',
+            '3 0 obj',
+            '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+            'endobj',
+            '4 0 obj',
+            '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+            'endobj',
+            '5 0 obj',
+            `<< /Filter /FlateDecode /Length ${rev1Stream.length} >>`,
+            'stream',
+            '',
+          ].join('\n'),
+          'latin1'
+        ),
+        rev1Stream,
+        Buffer.from(
+          [
+            '',
+            'endstream',
+            'endobj',
+            '6 0 obj',
+            '<< /Producer (Example stream\nGenerator) >>',
+            'endobj',
+            '% note about stream',
+            'xref',
+            '0 7',
+            '0000000000 65535 f ',
+            '0000000009 00000 n ',
+            '0000000058 00000 n ',
+            '0000000115 00000 n ',
+            '0000000240 00000 n ',
+            '0000000310 00000 n ',
+            '0000000420 00000 n ',
+            'trailer',
+            '<< /Size 7 /Root 1 0 R /Info 6 0 R >>',
+            'startxref',
+            '470',
+            '%%EOF',
+            '',
+          ].join('\n'),
+          'latin1'
+        ),
+      ]);
+      const rev2Stream = deflateSync(
+        Buffer.from('BT /F1 12 Tf 72 720 Td (Rev 2 clean) Tj ET\n', 'latin1')
+      );
+      const rev2Append = Buffer.concat([
+        Buffer.from(
+          `5 0 obj\n<< /Filter /FlateDecode /Length ${rev2Stream.length} >>\nstream\n`,
+          'latin1'
+        ),
+        rev2Stream,
+        Buffer.from(
+          '\nendstream\nendobj\nxref\n5 1\n0000000700 00000 n \ntrailer\n<< /Size 7 /Root 1 0 R /Prev 470 >>\nstartxref\n800\n%%EOF\n',
+          'latin1'
+        ),
+      ]);
+      const poc1Path = join(dir, 'poc1-comment-stream-incremental.pdf');
+      writeFileSync(poc1Path, Buffer.concat([rev1Header, rev2Append]));
+
+      for (const flag of ['--fail-on-incremental', '--strict']) {
+        const res = runCli([poc1Path, '--token', 'NON-EXISTENT-SENTINEL', flag, '--format', 'json']);
+        assert.equal(res.status, 1, `PoC 1 (${flag}) must FAIL exit 1, got ${res.status}`);
+        const report = JSON.parse(res.stdout);
+        assert.equal(report.verdict, 'FAIL');
+        assert.equal(report.incrementalUpdates.detected, true);
+        assert.equal(report.incrementalUpdates.eofCount, 2);
+        assert.equal(report.incrementalUpdates.startxrefCount, 2);
+      }
+
+      // PoC 2: `% note about stream\n` immediately before a FlateDecode content stream holding a secret token
+      const secretFlate = deflateSync(
+        Buffer.from('BT /F1 12 Tf 72 720 Td (Leak: CONFIDENTIAL-TOKEN-99) Tj ET\n', 'latin1')
+      );
+      const poc2Pdf = buildTestPdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        Buffer.concat([
+          Buffer.from(
+            `% note about stream\n<< /Filter /FlateDecode /Length ${secretFlate.length} >>\nstream\n`,
+            'latin1'
+          ),
+          secretFlate,
+          Buffer.from('\nendstream', 'latin1'),
+        ]),
+      ]);
+      const poc2Path = join(dir, 'poc2-comment-before-flate.pdf');
+      writeFileSync(poc2Path, poc2Pdf);
+
+      const poc2Res = runCli(
+        [poc2Path, '--token', 'CONFIDENTIAL-TOKEN-99', '--format', 'json'],
+        pureJsOnlyEnv()
+      );
+      assert.equal(
+        poc2Res.status,
+        1,
+        `PoC 2 must FAIL exit 1 in pure-JS mode, got ${poc2Res.status}`
+      );
+      const poc2Report = JSON.parse(poc2Res.stdout);
+      assert.equal(poc2Report.verdict, 'FAIL');
+      assert.equal(poc2Report.tokenChecks[0].status, 'LEAKED');
+    });
+  });
+
+  it('does not skip FlateDecode stream when stream dictionary contains `% /Subtype /Image` comment (PoC 3)', () => {
+    assert.equal(
+      stripPdfComments('<< /Filter /FlateDecode /Length 42 % /Subtype /Image\n>>'),
+      '<< /Filter /FlateDecode /Length 42 \n>>'
+    );
+
+    withTempDir((dir) => {
+      const secretFlate = deflateSync(
+        Buffer.from('BT /F1 12 Tf 72 720 Td (Secret: CONFIDENTIAL-TOKEN-99) Tj ET\n', 'latin1')
+      );
+      const poc3Pdf = buildTestPdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        Buffer.concat([
+          Buffer.from(
+            `<< /Filter /FlateDecode /Length ${secretFlate.length} % /Subtype /Image\n>>\nstream\n`,
+            'latin1'
+          ),
+          secretFlate,
+          Buffer.from('\nendstream', 'latin1'),
+        ]),
+      ]);
+      const poc3Path = join(dir, 'poc3-comment-subtype-image.pdf');
+      writeFileSync(poc3Path, poc3Pdf);
+
+      const res = runCli(
+        [poc3Path, '--token', 'CONFIDENTIAL-TOKEN-99', '--format', 'json'],
+        pureJsOnlyEnv()
+      );
+      assert.equal(res.status, 1, `PoC 3 must FAIL exit 1 in pure-JS mode, got ${res.status}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.verdict, 'FAIL');
+      assert.equal(report.engines.fallback_pure_js.imageStreamsSkipped, 0);
+      assert.equal(report.tokenChecks[0].status, 'LEAKED');
+    });
+  });
+
+  it('handles 1,000 repeated /EmbeddedFiles 999999 0 R markers in a ~2 MB PDF in O(n) time (< 100ms)', () => {
+    const repeatedMarkers = '/EmbeddedFiles 999999 0 R\n'.repeat(1000);
+    const padding = '0123456789abcdef'.repeat(128 * 1024); // ~2 MiB
+    const largeStructural = `%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Names << ${repeatedMarkers} >> >>\nendobj\n% ${padding}\ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n`;
+
+    const t0 = performance.now();
+    const res = detectAttachments(largeStructural);
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(res.detected, true);
+    assert.ok(
+      elapsedMs < 100,
+      `1,000 repeated /EmbeddedFiles 999999 0 R in ~2 MB took ${elapsedMs.toFixed(2)}ms (expected < 100ms)`
+    );
+  });
+
+  it('detects PDF 2.0 /AF associated-file /EF dictionaries without /Type /Filespec', () => {
+    withTempDir((dir) => {
+      const attachedPayload = deflateSync(Buffer.from('col1,col2\n1,2\n', 'latin1'));
+      const afPdf = buildTestPdf([
+        '<< /Type /Catalog /Pages 2 0 R /AF [6 0 R] >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>',
+        '<< /Length 4 >>\nstream\nq\nQ\n\nendstream',
+        Buffer.concat([
+          Buffer.from(
+            `<< /Filter /FlateDecode /Length ${attachedPayload.length} >>\nstream\n`,
+            'latin1'
+          ),
+          attachedPayload,
+          Buffer.from('\nendstream', 'latin1'),
+        ]),
+        '<< /F (associated.csv) /EF << /F 5 0 R >> >>',
+      ]);
+      const afPath = join(dir, 'pdf2-af-ef.pdf');
+      writeFileSync(afPath, afPdf);
+
+      const res = runCli(
+        [afPath, '--fail-on-attachments', '--format', 'json'],
+        pureJsOnlyEnv()
+      );
+      assert.equal(res.status, 1, `Expected exit 1 on /AF /EF attachment, got ${res.status}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.verdict, 'FAIL');
+      assert.equal(report.attachments.detected, true);
+      assert.ok(report.attachments.names.includes('associated.csv'));
+    });
+  });
+
+  it('escapes backticks and newlines in hostile attachment names in Markdown output', () => {
+    const md = formatMarkdown({
+      verdict: 'FAIL',
+      exitCode: 1,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      summary: 'FAIL: embedded attachment(s) detected.',
+      tool: { name: 'pdf-redaction-verifier', version: '1.1.0', license: 'MIT' },
+      file: { basename: 'test.pdf', bytes: 100, sha256: '0'.repeat(64) },
+      policy: {
+        strict: false,
+        failOnMetadata: false,
+        failOnText: false,
+        failOnIncremental: false,
+        failOnAttachments: true,
+        failOnOcg: false,
+        builtinPatterns: false,
+      },
+      engines: {
+        external_pdftotext: { status: 'NOT_INSTALLED', version: null, extractableBytes: null, matchedTokens: [] },
+        external_qpdf: { status: 'NOT_INSTALLED', version: null, extractableBytes: null, matchedTokens: [] },
+        external_pdfdetach: { status: 'NOT_INSTALLED', version: null, attachmentsCount: null, attachmentNames: [] },
+        fallback_pure_js: { status: 'VERIFIED', version: 'node', extractableBytes: 0, matchedTokens: [] },
+      },
+      warnings: [],
+      tokenChecks: [],
+      patternChecks: [],
+      metadata: {
+        sensitiveInfoKeyNames: [],
+        xmpPresent: false,
+        xmpTokenLeaks: [],
+        annotationCount: 0,
+        annotationTokenLeaks: [],
+      },
+      incrementalUpdates: { detected: false, eofCount: 1, startxrefCount: 1 },
+      attachments: {
+        detected: true,
+        count: 1,
+        names: ['evil`file\n# INJECTED_HEADING'],
+        externalPdfdetachStatus: 'NOT_INSTALLED',
+      },
+      optionalContentLayers: { detected: false, markersFound: [] },
+      comparisonConfig: {
+        unicodeNormalization: 'NFKC',
+        strippedBidiAndZeroWidthChars: true,
+        strippedCodePoints: ['U+061C', 'U+200B-U+200F', 'U+202A-U+202E', 'U+2066-U+2069', 'U+FEFF'],
+        tokensCheckedCount: 0,
+      },
+      limitations: [],
+    });
+
+    const attLine = md.split('\n').find((l) => l.includes('**Embedded attachments:**'));
+    assert.ok(attLine, 'Expected Embedded attachments bullet line in Markdown');
+    assert.ok(attLine.includes('``evil`file\\n# INJECTED_HEADING``'));
+    assert.equal(
+      md.split('\n').some((l) => l.startsWith('# INJECTED_HEADING')),
+      false,
+      'Hostile filename newline must not inject a Markdown heading line'
+    );
   });
 });

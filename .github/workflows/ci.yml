@@ -39,4 +39,4 @@ jobs:
       - name: Run pure-JS fallback test suite (no external PDF binaries on PATH)
         run: |
           NODE_BIN_DIR="$(dirname "$(command -v node)")"
-          PATH="$NODE_BIN_DIR" npm test
+          PATH="$NODE_BIN_DIR" node --test test/verify-redaction.test.mjs

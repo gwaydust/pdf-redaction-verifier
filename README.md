@@ -1,5 +1,7 @@
 # PDF Redaction Verifier (`pdf-redaction-verifier`)
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/gwaydust/pdf-redaction-verifier/badge)](https://scorecard.dev/viewer/?uri=github.com/gwaydust/pdf-redaction-verifier)
+
 An independent, zero-dependency, MIT-licensed verification harness for testing whether redacted PDFs truly removed sensitive text layers, decompressed PDF streams, annotations, and metadata — using third-party tools we do not control (**`pdftotext`** and **`qpdf`**) plus a transparent pure-JS structural fallback.
 
 Built so legal-tech reviewers, attorneys, paralegals, security engineers, and AI assistants can independently verify zero-leak redaction claims on any PDF exported from **BatesLocal** or any other PDF redaction tool.

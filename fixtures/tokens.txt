@@ -1,0 +1,8 @@
+# Synthetic dummy PII tokens for automated redaction verification fixtures
+# Blank lines and # comments are ignored by --tokens-file.
+
+Jane Example
+000-00-0001
+jane.example@example.invalid
+(555) 010-0199
+CONFIDENTIAL-TOKEN-99

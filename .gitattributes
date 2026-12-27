@@ -1,0 +1,2 @@
+# Preserve exact byte offsets and SHA-256 hashes in synthetic PDF fixtures
+*.pdf binary

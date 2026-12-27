@@ -1,0 +1,36 @@
+{
+    "name":  "pdf-redaction-verifier",
+    "version":  "1.0.0",
+    "description":  "Independent, zero-dependency MIT-licensed PDF redaction verification harness using pdftotext, qpdf, and pure-JS structural inspection.",
+    "type":  "module",
+    "license":  "MIT",
+    "bin":  {
+                "verify-redaction":  "./verify-redaction.mjs"
+            },
+    "engines":  {
+                    "node":  "\u003e=20.0.0"
+                },
+    "scripts":  {
+                    "test":  "node --test test/verify-redaction.test.mjs",
+                    "generate-fixtures":  "node scripts/generate-fixtures.mjs"
+                },
+    "keywords":  [
+                     "pdf",
+                     "redaction",
+                     "verification",
+                     "legal-tech",
+                     "security",
+                     "pdftotext",
+                     "qpdf",
+                     "pii"
+                 ],
+    "author":  "Waisway (Wai\u0027s Way Technology)",
+    "homepage":  "https://bateslocal.waisway.com/pdf-redaction-leak-benchmark",
+    "repository":  {
+                       "type":  "git",
+                       "url":  "git+https://github.com/gwaydust/pdf-redaction-verifier.git"
+                   },
+    "bugs":  {
+                 "url":  "https://github.com/gwaydust/pdf-redaction-verifier/issues"
+             }
+}

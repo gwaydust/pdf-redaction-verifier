@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Install independent external PDF tools (poppler-utils + qpdf)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils qpdf
+          pdftotext -v || true
+          qpdf --version
+
+      - name: Run full test suite (with pdftotext + qpdf)
+        run: npm test
+
+      - name: Run CLI end-to-end check on synthetic fixtures (require external tools)
+        run: |
+          node verify-redaction.mjs fixtures/fixture-flattened-redacted.pdf \
+            --tokens-file fixtures/tokens.json \
+            --require-external --fail-on-metadata --fail-on-text
+
+      - name: Run pure-JS fallback test suite (no external PDF binaries on PATH)
+        run: |
+          NODE_BIN_DIR="$(dirname "$(command -v node)")"
+          PATH="$NODE_BIN_DIR" npm test

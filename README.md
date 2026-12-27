@@ -15,7 +15,7 @@ Requires **Node.js >= 20** (zero `npm install` needed — zero runtime dependenc
 ### 1. Run the built-in self-test (proves fake black-box overlays FAIL and flattened redactions PASS)
 
 ```bash
-cd tools/redaction-verifier
+cd pdf-redaction-verifier
 npm test
 ```
 

@@ -17,7 +17,11 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { inspectPdfBuffer, STRIPPED_CODE_POINTS } from './lib/pdf-inspector.mjs';
+import {
+  inspectPdfBuffer,
+  MIN_HOMOGLYPH_TOKEN_LENGTH,
+  STRIPPED_CODE_POINTS,
+} from './lib/pdf-inspector.mjs';
 import { runPdfdetach, runPdftotext, runQpdf } from './lib/external-engines.mjs';
 import { formatJson, formatMarkdown, formatTerminal } from './lib/formatters.mjs';
 
@@ -28,7 +32,9 @@ export const SCHEMA_VERSION = '1.1.0';
 const LIMITATIONS = [
   'This harness verifies extractable text layers, decompressed PDF streams, incremental revisions, attachments, optional content layers, annotations, and metadata — it does NOT perform OCR or visual pixel inspection.',
   'Always visually inspect every page of a redacted PDF to confirm black redaction bars fully cover rendered pixels, scanned imagery, stamps, and handwritten notes.',
-  'Right-to-left (RTL) scripts (e.g., Arabic, Hebrew) stored in reversed visual glyph order rather than logical Unicode order may not match logical query tokens; we intentionally avoid automatic string-reversal heuristics to prevent false positives on short tokens.',
+  'Right-to-left (RTL) scripts (e.g., Arabic, Hebrew) stored in reversed visual glyph order rather than logical Unicode order may not match logical query tokens in pure-JS mode (external pdftotext handles visual-order BiDi via layout extraction); we intentionally avoid automatic string-reversal heuristics to prevent false positives on short tokens.',
+  'CID/Type0 fonts with custom glyph IDs require a /ToUnicode CMap (or Identity-Unicode CIDs) to map character codes back to Unicode; subsetted CID fonts that omit /ToUnicode cannot be decoded reliably by either pdftotext or pure-JS inspection.',
+  'Cyrillic/Greek confusable homoglyph matching is conservative: it applies only to tokens of at least 6 characters and only when an actual homoglyph is present, to avoid false positives on short words in benign Cyrillic/Greek documents.',
 ];
 
 const INSTALL_HINT =
@@ -246,25 +252,47 @@ export function verifyPdf(pdfPath, options = {}) {
     requireExternal: Boolean(options.requireExternal),
     builtinPatterns: Boolean(options.builtinPatterns),
     inspectOnly: Boolean(options.inspectOnly),
+    noExternal: Boolean(options.noExternal),
   };
 
-  // Run engines
-  const pdftotextRes = runPdftotext(absPath, {
-    tokens,
-    builtinPatterns: policy.builtinPatterns,
+  // Run engines (or explicitly disable all external binaries with --no-external)
+  const disabledEngine = () => ({
+    status: 'DISABLED',
+    version: null,
+    extractableBytes: null,
+    extractableChars: null,
+    matchedTokens: [],
+    tokenLocations: {},
+    patternMatches: [],
+    error: null,
   });
-  const qpdfRes = runQpdf(absPath, {
-    tokens,
-    builtinPatterns: policy.builtinPatterns,
-  });
-  const pdfdetachRes = runPdfdetach(absPath);
+  const pdftotextRes = policy.noExternal
+    ? disabledEngine()
+    : runPdftotext(absPath, {
+        tokens,
+        builtinPatterns: policy.builtinPatterns,
+      });
+  const qpdfRes = policy.noExternal
+    ? { ...disabledEngine(), warnings: [] }
+    : runQpdf(absPath, {
+        tokens,
+        builtinPatterns: policy.builtinPatterns,
+      });
+  const pdfdetachRes = policy.noExternal
+    ? { ...disabledEngine(), count: null, names: [] }
+    : runPdfdetach(absPath);
   const pureJsRes = inspectPdfBuffer(pdfBuffer, {
     tokens,
     builtinPatterns: policy.builtinPatterns,
   });
 
   const warnings = [];
-  if (pdftotextRes.status === 'NOT_INSTALLED') {
+  if (policy.noExternal) {
+    warnings.push(
+      '--no-external was set: external binaries (pdftotext/qpdf/pdfdetach) were not invoked; fallback_pure_js ran exclusively.'
+    );
+  }
+  if (!policy.noExternal && pdftotextRes.status === 'NOT_INSTALLED') {
     warnings.push(
       `pdftotext is NOT installed on PATH (status: NOT_INSTALLED). External text-layer verification did not run; fallback_pure_js ran instead. ${INSTALL_HINT}`
     );
@@ -272,7 +300,7 @@ export function verifyPdf(pdfPath, options = {}) {
     warnings.push(`pdftotext encountered an error: ${pdftotextRes.error}`);
   }
 
-  if (qpdfRes.status === 'NOT_INSTALLED') {
+  if (!policy.noExternal && qpdfRes.status === 'NOT_INSTALLED') {
     warnings.push(
       `qpdf is NOT installed on PATH (status: NOT_INSTALLED). External QDF stream decompression did not run; fallback_pure_js ran instead. ${INSTALL_HINT}`
     );
@@ -284,7 +312,7 @@ export function verifyPdf(pdfPath, options = {}) {
     }
   }
 
-  if (pdfdetachRes.status === 'NOT_INSTALLED') {
+  if (!policy.noExternal && pdfdetachRes.status === 'NOT_INSTALLED') {
     warnings.push(
       `pdfdetach is NOT installed on PATH (status: NOT_INSTALLED). External embedded-attachment enumeration did not run; fallback_pure_js structural attachment detection ran instead. ${INSTALL_HINT}`
     );
@@ -343,6 +371,10 @@ export function verifyPdf(pdfPath, options = {}) {
     unicodeNormalization: 'NFKC',
     strippedBidiAndZeroWidthChars: true,
     strippedCodePoints: [...STRIPPED_CODE_POINTS],
+    confusableHomoglyphFolding: true,
+    minTokenLengthForHomoglyphFolding: MIN_HOMOGLYPH_TOKEN_LENGTH,
+    adjacentTextRunsJoined: true,
+    toUnicodeCMapDecoding: true,
     tokensCheckedCount: tokens.length,
   };
 
@@ -637,6 +669,7 @@ Options:
       --strict               Alias enabling --fail-on-metadata, --fail-on-incremental,
                              --fail-on-attachments, and --fail-on-ocg (does NOT enable --fail-on-text)
       --require-external     Exit 2 unless both pdftotext and qpdf run successfully
+      --no-external          Disable all external binaries; run pure-JS fallback exclusively
       --inspect-only         Run structural/metadata inspection without tokens (verdict: INSPECTED)
       --format <type>        Stdout format: text (default), md, or json
       --json-out <path>      Write full JSON report to path
@@ -664,6 +697,7 @@ function parseArgs(argv) {
     failOnOcg: false,
     strict: false,
     requireExternal: false,
+    noExternal: false,
     inspectOnly: false,
     format: 'text',
     jsonOut: null,
@@ -735,6 +769,9 @@ function parseArgs(argv) {
         break;
       case '--require-external':
         opts.requireExternal = true;
+        break;
+      case '--no-external':
+        opts.noExternal = true;
         break;
       case '--inspect-only':
         opts.inspectOnly = true;
@@ -838,6 +875,7 @@ export function runCli(argv = process.argv.slice(2)) {
       failOnOcg: opts.failOnOcg,
       strict: opts.strict,
       requireExternal: opts.requireExternal,
+      noExternal: opts.noExternal,
       inspectOnly: opts.inspectOnly,
     });
   } catch (err) {

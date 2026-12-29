@@ -31,12 +31,109 @@ export const DUMMY_ARABIC_BASE_TOKEN = '\u0645\u062B\u0627\u0644'; // "مثال"
 export const DUMMY_ARABIC_PRESENTATION_FORM = '\uFEE3\uFE9C\uFE8E\uFEDD'; // U+FE70-U+FEFF shaped forms
 export const DUMMY_BIDI_OBFUSCATED_TOKEN = 'CONFIDENTIAL\u200E-\u202ETOKEN-99';
 
+// Multilingual CJK synthetic tokens (zero real PII)
+export const DUMMY_CJK_CHINESE_TOKEN = '\u79D8\u5BC6\u6587\u66F8-2026'; // 秘密文書-2026
+export const DUMMY_CJK_JAPANESE_TOKEN = '\u6A5F\u5BC6\u8CC7\u6599-\u6771\u4EAC'; // 機密資料-東京
+export const DUMMY_CJK_KOREAN_TOKEN = '\uAE30\uBC00\uBB38\uC11C-\uC11C\uC6B8'; // 기밀문서-서울
+export const DUMMY_CJK_BENIGN_TOKEN = '\u516C\u958B\u60C5\u5831-9999'; // 公開情報-9999 (absent)
+
+// Multilingual Arabic / RTL synthetic tokens
+export const DUMMY_ARABIC_CONTENT_TOKEN = '\u0633\u0631\u064A-\u0644\u0644\u063A\u0627\u064A\u0629-2026'; // سري-للغاية-2026
+export const DUMMY_ARABIC_ISOLATE_TOKEN = 'ARABIC-ISOLATE-88';
+export const DUMMY_ARABIC_SHAPED_BASE_TOKEN = '\u0648\u062B\u064A\u0642\u0629'; // وثيقة
+export const DUMMY_ARABIC_SHAPED_FORM = '\uFEED\uFE9B\uFEF4\uFED8\uFE94'; // U+FE70-U+FEFF
+export const DUMMY_ARABIC_BENIGN_TOKEN = '\u0633\u0644\u0627\u0645-\u0639\u0627\u0645'; // سلام-عام (absent)
+
+// Multilingual Cyrillic & Accented Latin (NFC/NFD) synthetic tokens
+export const DUMMY_CYRILLIC_TOKEN = '\u041A\u043E\u043D\u0444\u0438\u0434\u0435\u043D\u0446\u0438\u0430\u043B\u044C\u043D\u043E-42'; // Конфиденциально-42
+export const DUMMY_HOMOGLYPH_TOKEN = 'Redacted-Secret';
+export const DUMMY_ACCENTED_NFC_TOKEN = 'Caf\u00E9 R\u00E9sum\u00E9'; // NFC query matched against NFD in PDF
+export const DUMMY_ACCENTED_NFD_TOKEN = 'Mu\u0308ller Franc\u0327ois'; // NFD query matched against WinAnsi NFC in PDF
+export const DUMMY_WINANSI_EXTRA_TOKEN = '\u0152uvre \u0160koda'; // WinAnsi 0x80..0x9F bytes
+export const DUMMY_CYRILLIC_BENIGN_TOKEN = '\u041F\u0443\u0431\u043B\u0438\u0447\u043D\u044B\u0439-\u041E\u0442\u0447\u0435\u0442'; // Публичный-Отчет (absent)
+
+// Split-text-run synthetic tokens
+export const DUMMY_SPLIT_ADJACENT_TJ_TOKEN = 'SPLIT-ADJACENT-TJ-77';
+export const DUMMY_SPLIT_TJ_KERNING_TOKEN = 'KERNED-TOKEN-88';
+export const DUMMY_SPLIT_TJ_SPACED_TOKEN = 'ALPHA BRAVO CHARLIE';
+export const DUMMY_SPLIT_SAME_LINE_TD_TOKEN = 'SAMELINETD99';
+export const DUMMY_SPLIT_SAME_LINE_TM_TOKEN = 'SAMELINETM44';
+export const DUMMY_SPLIT_FONT_SWITCH_TOKEN = 'FONTSWITCH55';
+export const DUMMY_SPLIT_DASH_GUARD_TOKEN = 'DASH-GUARD-66';
+export const DUMMY_SPLIT_WRAPPED_PHRASE_TOKEN = 'WRAPPED PHRASE';
+export const DUMMY_SPLIT_CJK_TJ_TOKEN = '\u79D8\u5BC6\u6587\u66F8'; // 秘密文書
+
 function encodeUtf16BeHex(str) {
   let hex = 'FEFF';
   for (let i = 0; i < str.length; i++) {
     hex += str.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
   }
   return hex;
+}
+
+function encodeRawUtf16BeHex(str) {
+  let hex = '';
+  for (let i = 0; i < str.length; i++) {
+    hex += str.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+  }
+  return hex;
+}
+
+function buildIdentityUnicodeCMap() {
+  return [
+    '/CIDInit /ProcSet findresource begin',
+    '12 dict begin',
+    'begincmap',
+    '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+    '/CMapName /Adobe-Identity-UCS def',
+    '/CMapType 2 def',
+    '1 begincodespacerange',
+    '<0000> <FFFF>',
+    'endcodespacerange',
+    '1 beginbfrange',
+    '<0020> <FFFD> <0020>',
+    'endbfrange',
+    'endcmap',
+    'CMapName currentdict /CMap defineresource pop',
+    'end',
+    'end',
+    '',
+  ].join('\n');
+}
+
+function buildRemappedBfCharCMap(str, startCid = 1) {
+  const entries = [];
+  let cid = startCid;
+  for (let i = 0; i < str.length; i++) {
+    const cidHex = cid.toString(16).toUpperCase().padStart(4, '0');
+    const uniHex = str.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+    entries.push(`<${cidHex}> <${uniHex}>`);
+    cid++;
+  }
+  const cmap = [
+    '/CIDInit /ProcSet findresource begin',
+    '12 dict begin',
+    'begincmap',
+    '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+    '/CMapName /Synthetic-Remapped-UCS def',
+    '/CMapType 2 def',
+    '1 begincodespacerange',
+    '<0000> <FFFF>',
+    'endcodespacerange',
+    `${entries.length} beginbfchar`,
+    ...entries,
+    'endbfchar',
+    'endcmap',
+    'CMapName currentdict /CMap defineresource pop',
+    'end',
+    'end',
+    '',
+  ].join('\n');
+  let cidSeqHex = '';
+  for (let i = 0; i < str.length; i++) {
+    cidSeqHex += (startCid + i).toString(16).toUpperCase().padStart(4, '0');
+  }
+  return { cmap, cidSeqHex };
 }
 
 /**
@@ -456,6 +553,239 @@ export function generateUnicodeBidiArabicPdf() {
   return buildPdf(objects, { rootObjNum: 1 });
 }
 
+/**
+ * 8. fixture-multilingual-cjk.pdf
+ *    Synthetic Chinese, Japanese (custom remapped CID -> ToUnicode bfchar), and Korean
+ *    text across Type0/CIDFontType2 content streams, UTF-16BE /Info, and XMP metadata.
+ */
+export function generateMultilingualCjkPdf() {
+  const identityCMap = buildIdentityUnicodeCMap();
+  const remappedJp = buildRemappedBfCharCMap(DUMMY_CJK_JAPANESE_TOKEN, 1);
+
+  const contentStream = [
+    'BT',
+    '/F1 12 Tf',
+    '72 740 Td',
+    `<${encodeRawUtf16BeHex('\u516C\u958B\u8CC7\u6599 \u4E00\u822C\u6848\u5185')}> Tj`,
+    '0 -22 Td',
+    `<${encodeRawUtf16BeHex(DUMMY_CJK_CHINESE_TOKEN)}> Tj`,
+    '/F2 12 Tf',
+    '0 -22 Td',
+    `<${remappedJp.cidSeqHex}> Tj`,
+    '/F1 12 Tf',
+    '0 -22 Td',
+    `<${encodeRawUtf16BeHex(DUMMY_CJK_KOREAN_TOKEN)}> Tj`,
+    'ET',
+    '',
+  ].join('\n');
+
+  const xmpXml = Buffer.from(
+    [
+      '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+      '<x:xmpmeta xmlns:x="adobe:ns:meta/">',
+      '  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+      '    <rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">',
+      `      <dc:title><rdf:Alt><rdf:li xml:lang="x-default">${DUMMY_CJK_KOREAN_TOKEN}</rdf:li></rdf:Alt></dc:title>`,
+      '    </rdf:Description>',
+      '  </rdf:RDF>',
+      '</x:xmpmeta>',
+      '<?xpacket end="w"?>',
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+
+  const objects = [
+    // 1: Catalog
+    '<< /Type /Catalog /Pages 2 0 R /Metadata 11 0 R >>',
+    // 2: Pages
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    // 3: Page 1 with two Type0 fonts (/F1 Identity-UCS, /F2 Remapped bfchar)
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 7 0 R >> >> /Contents 10 0 R >>',
+    // 4: Font /F1 (Type0 Identity-UCS)
+    '<< /Type /Font /Subtype /Type0 /BaseFont /SyntheticCJK /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>',
+    // 5: Descendant CIDFontType2 for /F1
+    '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SyntheticCJK /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>',
+    // 6: /ToUnicode CMap for /F1
+    makeStreamObject([], identityCMap, { compress: true }),
+    // 7: Font /F2 (Type0 with custom remapped CIDs via beginbfchar)
+    '<< /Type /Font /Subtype /Type0 /BaseFont /SyntheticJP /Encoding /Identity-H /DescendantFonts [8 0 R] /ToUnicode 9 0 R >>',
+    // 8: Descendant CIDFontType2 for /F2
+    '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SyntheticJP /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>',
+    // 9: /ToUnicode CMap for /F2
+    makeStreamObject([], remappedJp.cmap, { compress: true }),
+    // 10: FlateDecode page content stream
+    makeStreamObject([], contentStream, { compress: true }),
+    // 11: XMP Metadata stream
+    makeStreamObject(['/Type /Metadata', '/Subtype /XML'], xmpXml, { compress: false }),
+    // 12: /Info dictionary with UTF-16BE CJK subject
+    `<< /Subject <${encodeUtf16BeHex(DUMMY_CJK_CHINESE_TOKEN)}> >>`,
+  ];
+
+  return buildPdf(objects, { rootObjNum: 1, infoObjNum: 12 });
+}
+
+/**
+ * 9. fixture-multilingual-arabic-rtl.pdf
+ *    Synthetic logical-order Arabic content stream, Arabic Presentation Forms-B in content
+ *    stream, and BiDi-isolate + soft-hyphen + word-joiner obfuscation.
+ */
+export function generateMultilingualArabicRtlPdf() {
+  const identityCMap = buildIdentityUnicodeCMap();
+  const isolateObfuscated = '\u2067ARABIC\u00AD-\u2060ISOLATE-88\u2069';
+
+  const contentStream = [
+    'BT',
+    '/F1 12 Tf',
+    '72 740 Td',
+    `<${encodeRawUtf16BeHex('\u0645\u0644\u0641 \u0639\u0627\u0645')}> Tj`,
+    '0 -22 Td',
+    `<${encodeRawUtf16BeHex(DUMMY_ARABIC_CONTENT_TOKEN)}> Tj`,
+    '0 -22 Td',
+    `<${encodeRawUtf16BeHex(DUMMY_ARABIC_SHAPED_FORM)}> Tj`,
+    '0 -22 Td',
+    `<${encodeRawUtf16BeHex(isolateObfuscated)}> Tj`,
+    'ET',
+    '',
+  ].join('\n');
+
+  const objects = [
+    // 1: Catalog
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    // 2: Pages
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    // 3: Page 1
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>',
+    // 4: Type0 font
+    '<< /Type /Font /Subtype /Type0 /BaseFont /SyntheticArabic /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>',
+    // 5: CIDFontType2
+    '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SyntheticArabic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>',
+    // 6: /ToUnicode CMap
+    makeStreamObject([], identityCMap, { compress: true }),
+    // 7: Content stream
+    makeStreamObject([], contentStream, { compress: true }),
+  ];
+
+  return buildPdf(objects, { rootObjNum: 1 });
+}
+
+/**
+ * 10. fixture-multilingual-cyrillic-latin.pdf
+ *     Synthetic Cyrillic text, Cyrillic homoglyph-spoofed Latin token, NFD-stored accented Latin,
+ *     and WinAnsiEncoding NFC + 0x80..0x9F accented Latin text.
+ */
+export function generateMultilingualCyrillicLatinPdf() {
+  const identityCMap = buildIdentityUnicodeCMap();
+  const homoglyphSpoofed = 'R\u0435d\u0430\u0441t\u0435d-S\u0435\u0441r\u0435t';
+  const nfdAccented = 'Cafe\u0301 Re\u0301sume\u0301';
+  const benignCyrillic = '\u041E\u0442\u043A\u0440\u044B\u0442\u044B\u0439 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u0440\u0430\u0445'; // Открытый документ рах
+
+  const contentStream = [
+    'BT',
+    '/F1 12 Tf',
+    '72 740 Td',
+    `<${encodeRawUtf16BeHex(benignCyrillic)}> Tj`,
+    '0 -22 Td',
+    `<${encodeRawUtf16BeHex(DUMMY_CYRILLIC_TOKEN)}> Tj`,
+    '0 -22 Td',
+    `<${encodeRawUtf16BeHex(homoglyphSpoofed)}> Tj`,
+    '0 -22 Td',
+    `<${encodeRawUtf16BeHex(nfdAccented)}> Tj`,
+    '/F2 12 Tf',
+    '0 -22 Td',
+    '(M\\374ller Fran\\347ois) Tj',
+    '0 -22 Td',
+    '(\\214uvre \\212koda) Tj',
+    'ET',
+    '',
+  ].join('\n');
+
+  const objects = [
+    // 1: Catalog
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    // 2: Pages
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    // 3: Page 1 (/F1 Type0 Unicode, /F2 Helvetica WinAnsiEncoding)
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 7 0 R >> >> /Contents 8 0 R >>',
+    // 4: /F1 Type0 font
+    '<< /Type /Font /Subtype /Type0 /BaseFont /SyntheticCyrillic /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>',
+    // 5: CIDFontType2
+    '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SyntheticCyrillic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>',
+    // 6: /ToUnicode CMap
+    makeStreamObject([], identityCMap, { compress: true }),
+    // 7: /F2 Type1 Helvetica WinAnsiEncoding
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    // 8: Content stream
+    makeStreamObject([], contentStream, { compress: true }),
+  ];
+
+  return buildPdf(objects, { rootObjNum: 1 });
+}
+
+/**
+ * 11. fixture-split-text-runs.pdf
+ *     Exercises adjacent Tj runs, TJ kerning arrays, TJ word-space arrays, same-line Td/Tm
+ *     splits, mid-token font switches (Tf), non-text dash arrays ([3 3] 0 d) before Tj,
+ *     multi-word line wraps, non-concatenating separate lines, and 2-byte split CJK TJ runs.
+ */
+export function generateSplitTextRunsPdf() {
+  const identityCMap = buildIdentityUnicodeCMap();
+  const cjkChars = [...DUMMY_SPLIT_CJK_TJ_TOKEN].map((ch) => encodeRawUtf16BeHex(ch));
+
+  const contentStream = [
+    'BT',
+    '/F1 12 Tf',
+    '72 740 Td',
+    '(SPLIT-) Tj (ADJACENT-) Tj (TJ-77) Tj',
+    '0 -20 Td',
+    '[(KERN) 20 (ED-) -15 (TOKEN) 10 (-88)] TJ',
+    '0 -20 Td',
+    '[(ALPHA) -280 (BRAVO) -280 (CHARLIE)] TJ',
+    '0 -20 Td',
+    '(SAME) Tj 33 0 Td (LINE) Tj 27 0 Td (TD99) Tj',
+    '1 0 0 1 72 660 Tm',
+    '(SAME) Tj 1 0 0 1 105 660 Tm (LINE) Tj 1 0 0 1 132 660 Tm (TM44) Tj',
+    '1 0 0 1 72 640 Tm',
+    '/F1 12 Tf (FONT) Tj /F1 12 Tf (SWITCH) Tj /F1 12 Tf (55) Tj',
+    '0 -20 Td',
+    '[3 3] 0 d (DASH-GUARD-66) Tj',
+    '0 -20 Td',
+    '(WRAPPED) Tj',
+    '0 -16 Td',
+    '(PHRASE) Tj',
+    '0 -24 Td',
+    '(NORTH) Tj',
+    '0 -16 Td',
+    '(SOUTH) Tj',
+    '/F2 12 Tf',
+    '0 -24 Td',
+    `[<${cjkChars[0]}> 10 <${cjkChars[1]}> -10 <${cjkChars[2]}> 5 <${cjkChars[3]}>] TJ`,
+    'ET',
+    '',
+  ].join('\n');
+
+  const objects = [
+    // 1: Catalog
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    // 2: Pages
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    // 3: Page 1 (/F1 Helvetica, /F2 Type0 CJK)
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 8 0 R >>',
+    // 4: /F1 Helvetica
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    // 5: /F2 Type0 CJK
+    '<< /Type /Font /Subtype /Type0 /BaseFont /SyntheticCJK /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>',
+    // 6: CIDFontType2
+    '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SyntheticCJK /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>',
+    // 7: /ToUnicode CMap
+    makeStreamObject([], identityCMap, { compress: true }),
+    // 8: Content stream
+    makeStreamObject([], contentStream, { compress: true }),
+  ];
+
+  return buildPdf(objects, { rootObjNum: 1 });
+}
+
 export function generateAllFixtures(targetDir = FIXTURES_DIR) {
   mkdirSync(targetDir, { recursive: true });
 
@@ -467,6 +797,10 @@ export function generateAllFixtures(targetDir = FIXTURES_DIR) {
     embeddedAttachment: join(targetDir, 'fixture-embedded-attachment.pdf'),
     ocgLayer: join(targetDir, 'fixture-ocg-layer.pdf'),
     unicodeBidiArabic: join(targetDir, 'fixture-unicode-bidi-arabic.pdf'),
+    multilingualCjk: join(targetDir, 'fixture-multilingual-cjk.pdf'),
+    multilingualArabicRtl: join(targetDir, 'fixture-multilingual-arabic-rtl.pdf'),
+    multilingualCyrillicLatin: join(targetDir, 'fixture-multilingual-cyrillic-latin.pdf'),
+    splitTextRuns: join(targetDir, 'fixture-split-text-runs.pdf'),
     tokensJson: join(targetDir, 'tokens.json'),
     tokensTxt: join(targetDir, 'tokens.txt'),
   };
@@ -478,6 +812,10 @@ export function generateAllFixtures(targetDir = FIXTURES_DIR) {
   writeFileSync(files.embeddedAttachment, generateEmbeddedAttachmentPdf());
   writeFileSync(files.ocgLayer, generateOcgLayerPdf());
   writeFileSync(files.unicodeBidiArabic, generateUnicodeBidiArabicPdf());
+  writeFileSync(files.multilingualCjk, generateMultilingualCjkPdf());
+  writeFileSync(files.multilingualArabicRtl, generateMultilingualArabicRtlPdf());
+  writeFileSync(files.multilingualCyrillicLatin, generateMultilingualCyrillicLatinPdf());
+  writeFileSync(files.splitTextRuns, generateSplitTextRunsPdf());
 
   writeFileSync(
     files.tokensJson,

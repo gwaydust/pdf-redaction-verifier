@@ -17,6 +17,7 @@ import { deflateSync } from 'node:zlib';
 import {
   decodeAscii85Stream,
   decodeAsciiHexStream,
+  decodeBufferWithCMap,
   decodePdfHexString,
   decodePdfLiteralString,
   detectAttachments,
@@ -25,16 +26,42 @@ import {
   extractTextFromContentStream,
   findTokenMatches,
   inspectPdfBuffer,
+  MIN_HOMOGLYPH_TOKEN_LENGTH,
   normalizeForMatching,
+  parseToUnicodeCMap,
   stripPdfComments,
+  STRIPPED_CODE_POINTS,
 } from '../lib/pdf-inspector.mjs';
 import { formatMarkdown } from '../lib/formatters.mjs';
 import { parsePdfdetachListOutput } from '../lib/external-engines.mjs';
 import {
+  DUMMY_ACCENTED_NFC_TOKEN,
+  DUMMY_ACCENTED_NFD_TOKEN,
   DUMMY_ARABIC_BASE_TOKEN,
+  DUMMY_ARABIC_BENIGN_TOKEN,
+  DUMMY_ARABIC_CONTENT_TOKEN,
+  DUMMY_ARABIC_ISOLATE_TOKEN,
   DUMMY_ARABIC_PRESENTATION_FORM,
+  DUMMY_ARABIC_SHAPED_BASE_TOKEN,
   DUMMY_BIDI_OBFUSCATED_TOKEN,
+  DUMMY_CJK_BENIGN_TOKEN,
+  DUMMY_CJK_CHINESE_TOKEN,
+  DUMMY_CJK_JAPANESE_TOKEN,
+  DUMMY_CJK_KOREAN_TOKEN,
+  DUMMY_CYRILLIC_BENIGN_TOKEN,
+  DUMMY_CYRILLIC_TOKEN,
+  DUMMY_HOMOGLYPH_TOKEN,
+  DUMMY_SPLIT_ADJACENT_TJ_TOKEN,
+  DUMMY_SPLIT_CJK_TJ_TOKEN,
+  DUMMY_SPLIT_DASH_GUARD_TOKEN,
+  DUMMY_SPLIT_FONT_SWITCH_TOKEN,
+  DUMMY_SPLIT_SAME_LINE_TD_TOKEN,
+  DUMMY_SPLIT_SAME_LINE_TM_TOKEN,
+  DUMMY_SPLIT_TJ_KERNING_TOKEN,
+  DUMMY_SPLIT_TJ_SPACED_TOKEN,
+  DUMMY_SPLIT_WRAPPED_PHRASE_TOKEN,
   DUMMY_TOKENS,
+  DUMMY_WINANSI_EXTRA_TOKEN,
   generateAllFixtures,
 } from '../scripts/generate-fixtures.mjs';
 
@@ -50,6 +77,10 @@ const INCREMENTAL_PDF = join(FIXTURES, 'fixture-incremental-save.pdf');
 const ATTACHMENT_PDF = join(FIXTURES, 'fixture-embedded-attachment.pdf');
 const OCG_PDF = join(FIXTURES, 'fixture-ocg-layer.pdf');
 const UNICODE_BIDI_PDF = join(FIXTURES, 'fixture-unicode-bidi-arabic.pdf');
+const MULTILINGUAL_CJK_PDF = join(FIXTURES, 'fixture-multilingual-cjk.pdf');
+const MULTILINGUAL_ARABIC_RTL_PDF = join(FIXTURES, 'fixture-multilingual-arabic-rtl.pdf');
+const MULTILINGUAL_CYRILLIC_LATIN_PDF = join(FIXTURES, 'fixture-multilingual-cyrillic-latin.pdf');
+const SPLIT_TEXT_RUNS_PDF = join(FIXTURES, 'fixture-split-text-runs.pdf');
 const TOKENS_JSON = join(FIXTURES, 'tokens.json');
 const TOKENS_TXT = join(FIXTURES, 'tokens.txt');
 
@@ -450,6 +481,16 @@ describe('Pure-JS Inspector Unit Tests & Determinism', () => {
       assert.deepEqual(readFileSync(generated.embeddedAttachment), readFileSync(ATTACHMENT_PDF));
       assert.deepEqual(readFileSync(generated.ocgLayer), readFileSync(OCG_PDF));
       assert.deepEqual(readFileSync(generated.unicodeBidiArabic), readFileSync(UNICODE_BIDI_PDF));
+      assert.deepEqual(readFileSync(generated.multilingualCjk), readFileSync(MULTILINGUAL_CJK_PDF));
+      assert.deepEqual(
+        readFileSync(generated.multilingualArabicRtl),
+        readFileSync(MULTILINGUAL_ARABIC_RTL_PDF)
+      );
+      assert.deepEqual(
+        readFileSync(generated.multilingualCyrillicLatin),
+        readFileSync(MULTILINGUAL_CYRILLIC_LATIN_PDF)
+      );
+      assert.deepEqual(readFileSync(generated.splitTextRuns), readFileSync(SPLIT_TEXT_RUNS_PDF));
     });
   });
 });
@@ -843,7 +884,11 @@ describe('v1.1.0 Community Hardening — Incremental Saves, Attachments, OCG, NF
     assert.deepEqual(report.comparisonConfig, {
       unicodeNormalization: 'NFKC',
       strippedBidiAndZeroWidthChars: true,
-      strippedCodePoints: ['U+061C', 'U+200B-U+200F', 'U+202A-U+202E', 'U+2066-U+2069', 'U+FEFF'],
+      strippedCodePoints: [...STRIPPED_CODE_POINTS],
+      confusableHomoglyphFolding: true,
+      minTokenLengthForHomoglyphFolding: MIN_HOMOGLYPH_TOKEN_LENGTH,
+      adjacentTextRunsJoined: true,
+      toUnicodeCMapDecoding: true,
       tokensCheckedCount: 2,
     });
 
@@ -862,6 +907,9 @@ describe('v1.1.0 Community Hardening — Incremental Saves, Attachments, OCG, NF
     assert.ok(mdRes.stdout.includes('`NFKC`'));
     assert.ok(mdRes.stdout.includes('`U+061C`'));
     assert.ok(mdRes.stdout.includes('`U+FEFF`'));
+    assert.ok(mdRes.stdout.includes('Confusable Cyrillic/Greek homoglyph folding'));
+    assert.ok(mdRes.stdout.includes('Adjacent same-line text runs joined'));
+    assert.ok(mdRes.stdout.includes('`/ToUnicode` CMap decoding'));
     assert.ok(mdRes.stdout.includes('## Structural Security Checks'));
   });
 
@@ -1178,3 +1226,306 @@ describe('v1.1.0 Community Hardening — Incremental Saves, Attachments, OCG, NF
     );
   });
 });
+
+describe('Multilingual (CJK, Arabic/RTL, Cyrillic, Accented Latin) & Split-Text-Run Verification', () => {
+  it('detects CJK leaks (Chinese Identity-UCS, Japanese remapped /ToUnicode bfchar, Korean Hangul) and passes benign CJK queries', () => {
+    const leakRes = runCli([
+      MULTILINGUAL_CJK_PDF,
+      '--token',
+      DUMMY_CJK_CHINESE_TOKEN,
+      '--token',
+      DUMMY_CJK_JAPANESE_TOKEN,
+      '--token',
+      DUMMY_CJK_KOREAN_TOKEN,
+      '--format',
+      'json',
+    ]);
+    assert.equal(leakRes.status, 1, `Expected exit 1 on CJK leak fixture, got ${leakRes.status}`);
+    const report = JSON.parse(leakRes.stdout);
+    assert.equal(report.verdict, 'FAIL');
+    assert.equal(report.tokenChecks.length, 3);
+    for (const check of report.tokenChecks) {
+      assert.equal(check.status, 'LEAKED', `Expected CJK token to be LEAKED: ${check.token}`);
+    }
+    assert.equal(report.engines.fallback_pure_js.matchedTokens.length, 3);
+    if (report.engines.external_pdftotext.status === 'VERIFIED') {
+      assert.equal(report.engines.external_pdftotext.matchedTokens.length, 3);
+    }
+
+    // Benign non-matching CJK token must PASS (exit 0)
+    const benignRes = runCli([
+      MULTILINGUAL_CJK_PDF,
+      '--token',
+      DUMMY_CJK_BENIGN_TOKEN,
+      '--format',
+      'json',
+    ]);
+    assert.equal(benignRes.status, 0);
+    const benignReport = JSON.parse(benignRes.stdout);
+    assert.equal(benignReport.verdict, 'PASS');
+    assert.equal(benignReport.tokenChecks[0].status, 'CLEAN');
+  });
+
+  it('detects Arabic/RTL content-stream leaks (logical order, presentation forms, BiDi isolates) and passes benign Arabic queries', () => {
+    const leakRes = runCli([
+      MULTILINGUAL_ARABIC_RTL_PDF,
+      '--token',
+      DUMMY_ARABIC_CONTENT_TOKEN,
+      '--token',
+      DUMMY_ARABIC_ISOLATE_TOKEN,
+      '--token',
+      DUMMY_ARABIC_SHAPED_BASE_TOKEN,
+      '--format',
+      'json',
+    ]);
+    assert.equal(leakRes.status, 1);
+    const report = JSON.parse(leakRes.stdout);
+    assert.equal(report.verdict, 'FAIL');
+    assert.equal(report.tokenChecks.length, 3);
+    for (const check of report.tokenChecks) {
+      assert.equal(check.status, 'LEAKED');
+    }
+    assert.equal(report.engines.fallback_pure_js.matchedTokens.length, 3);
+    if (report.engines.external_pdftotext.status === 'VERIFIED') {
+      assert.equal(report.engines.external_pdftotext.matchedTokens.length, 3);
+    }
+
+    // Benign non-matching Arabic token must PASS (exit 0)
+    const benignRes = runCli([
+      MULTILINGUAL_ARABIC_RTL_PDF,
+      '--token',
+      DUMMY_ARABIC_BENIGN_TOKEN,
+      '--format',
+      'json',
+    ]);
+    assert.equal(benignRes.status, 0);
+    assert.equal(JSON.parse(benignRes.stdout).verdict, 'PASS');
+  });
+
+  it('detects Cyrillic, homoglyph-spoofed Latin, NFC/NFD accented Latin, and WinAnsi 0x80..0x9F leaks without false positives on benign Cyrillic', () => {
+    const leakRes = runCli([
+      MULTILINGUAL_CYRILLIC_LATIN_PDF,
+      '--token',
+      DUMMY_CYRILLIC_TOKEN,
+      '--token',
+      DUMMY_HOMOGLYPH_TOKEN,
+      '--token',
+      DUMMY_ACCENTED_NFC_TOKEN,
+      '--token',
+      DUMMY_ACCENTED_NFD_TOKEN,
+      '--token',
+      DUMMY_WINANSI_EXTRA_TOKEN,
+      '--format',
+      'json',
+    ]);
+    assert.equal(leakRes.status, 1);
+    const report = JSON.parse(leakRes.stdout);
+    assert.equal(report.verdict, 'FAIL');
+    assert.equal(report.tokenChecks.length, 5);
+    for (const check of report.tokenChecks) {
+      assert.equal(check.status, 'LEAKED', `Expected leaked token: ${check.token}`);
+    }
+    assert.equal(report.engines.fallback_pure_js.matchedTokens.length, 5);
+    if (report.engines.external_pdftotext.status === 'VERIFIED') {
+      assert.equal(report.engines.external_pdftotext.matchedTokens.length, 5);
+    }
+
+    // Benign absent Cyrillic token + short (< 6 chars) Latin word vs Cyrillic lookalike ("рах" vs "pax") must PASS
+    const benignRes = runCli([
+      MULTILINGUAL_CYRILLIC_LATIN_PDF,
+      '--token',
+      DUMMY_CYRILLIC_BENIGN_TOKEN,
+      '--token',
+      'pax',
+      '--format',
+      'json',
+    ]);
+    assert.equal(benignRes.status, 0);
+    const benignReport = JSON.parse(benignRes.stdout);
+    assert.equal(benignReport.verdict, 'PASS');
+    assert.equal(benignReport.tokenChecks[0].status, 'CLEAN');
+    assert.equal(benignReport.tokenChecks[1].status, 'CLEAN');
+  });
+
+  it('detects split-text-run leaks (Tj, TJ kerning/spacing, same-line Td/Tm, Tf switch, dash guard, wrapped phrase, CJK TJ) without cross-line false positives', () => {
+    const splitTokens = [
+      DUMMY_SPLIT_ADJACENT_TJ_TOKEN,
+      DUMMY_SPLIT_TJ_KERNING_TOKEN,
+      DUMMY_SPLIT_TJ_SPACED_TOKEN,
+      DUMMY_SPLIT_SAME_LINE_TD_TOKEN,
+      DUMMY_SPLIT_SAME_LINE_TM_TOKEN,
+      DUMMY_SPLIT_FONT_SWITCH_TOKEN,
+      DUMMY_SPLIT_DASH_GUARD_TOKEN,
+      DUMMY_SPLIT_WRAPPED_PHRASE_TOKEN,
+      DUMMY_SPLIT_CJK_TJ_TOKEN,
+    ];
+    const leakArgs = [SPLIT_TEXT_RUNS_PDF, '--format', 'json'];
+    for (const t of splitTokens) {
+      leakArgs.push('--token', t);
+    }
+    const leakRes = runCli(leakArgs);
+    assert.equal(leakRes.status, 1);
+    const report = JSON.parse(leakRes.stdout);
+    assert.equal(report.verdict, 'FAIL');
+    assert.equal(report.tokenChecks.length, splitTokens.length);
+    for (const check of report.tokenChecks) {
+      assert.equal(check.status, 'LEAKED', `Expected split-run token LEAKED: ${check.token}`);
+    }
+    assert.equal(report.engines.fallback_pure_js.matchedTokens.length, splitTokens.length);
+    if (report.engines.external_pdftotext.status === 'VERIFIED') {
+      assert.equal(report.engines.external_pdftotext.matchedTokens.length, splitTokens.length);
+    }
+
+    // Separate lines (NORTH / SOUTH) must NOT concatenate into NORTHSOUTH
+    const benignRes = runCli([
+      SPLIT_TEXT_RUNS_PDF,
+      '--token',
+      'NORTHSOUTH',
+      '--token',
+      'ABSENT-SPLIT-TOKEN',
+      '--format',
+      'json',
+    ]);
+    assert.equal(benignRes.status, 0);
+    const benignReport = JSON.parse(benignRes.stdout);
+    assert.equal(benignReport.verdict, 'PASS');
+    assert.equal(benignReport.tokenChecks[0].status, 'CLEAN');
+    assert.equal(benignReport.tokenChecks[1].status, 'CLEAN');
+  });
+
+  it('PASSES (exit 0) on flattened/clean PDF for all multilingual and split-run tokens in both normal and --no-external modes', () => {
+    const allMultilingualTokens = [
+      DUMMY_CJK_CHINESE_TOKEN,
+      DUMMY_CJK_JAPANESE_TOKEN,
+      DUMMY_CJK_KOREAN_TOKEN,
+      DUMMY_ARABIC_CONTENT_TOKEN,
+      DUMMY_ARABIC_BASE_TOKEN,
+      DUMMY_CYRILLIC_TOKEN,
+      DUMMY_ACCENTED_NFC_TOKEN,
+      DUMMY_ACCENTED_NFD_TOKEN,
+      DUMMY_SPLIT_ADJACENT_TJ_TOKEN,
+      DUMMY_SPLIT_TJ_KERNING_TOKEN,
+    ];
+
+    for (const extraFlags of [[], ['--no-external']]) {
+      const args = [FLATTENED_PDF, '--strict', '--fail-on-text', '--format', 'json', ...extraFlags];
+      for (const t of allMultilingualTokens) args.push('--token', t);
+      const res = runCli(args);
+      assert.equal(res.status, 0, `Expected exit 0 on flattened PDF with flags ${extraFlags.join(' ')}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.verdict, 'PASS');
+      assert.equal(report.engines.fallback_pure_js.extractableBytes, 0);
+      assert.equal(report.tokenChecks.every((c) => c.status === 'CLEAN'), true);
+      if (extraFlags.includes('--no-external')) {
+        assert.equal(report.engines.external_pdftotext.status, 'DISABLED');
+        assert.equal(report.engines.external_qpdf.status, 'DISABLED');
+        assert.equal(report.engines.external_pdfdetach.status, 'DISABLED');
+      }
+    }
+  });
+
+  it('unit-tests /ToUnicode CMap parsing (bfchar, bfrange scalar & array), BOM-less UTF-16BE, and WinAnsi 0x80..0x9F', () => {
+    const cmapText = [
+      'begincmap',
+      '2 beginbfchar',
+      '<0001> <79D8>',
+      '<0002> <00650301>',
+      'endbfchar',
+      '2 beginbfrange',
+      '<0020> <FFFD> <0020>',
+      '<0010> <0011> [<0410> <0411>]',
+      'endbfrange',
+      'endcmap',
+    ].join('\n');
+    const cmap = parseToUnicodeCMap(cmapText);
+    assert.ok(cmap);
+    assert.equal(decodeBufferWithCMap(Buffer.from('00010002', 'hex'), cmap), '\u79D8e\u0301');
+    assert.equal(decodeBufferWithCMap(Buffer.from('00100011', 'hex'), cmap), '\u0410\u0411');
+    assert.equal(decodeBufferWithCMap(Buffer.from('4E2D', 'hex'), cmap), '\u4E2D');
+
+    // Single 2-byte CJK, BOM-less Cyrillic (0x04..), BOM-less Arabic (0x06..)
+    assert.equal(decodePdfHexString('79D8'), '\u79D8');
+    assert.equal(decodePdfHexString('04210435043A044004350442'), '\u0421\u0435\u043A\u0440\u0435\u0442');
+    assert.equal(decodePdfHexString('0645062B06270644'), '\u0645\u062B\u0627\u0644');
+
+    // WinAnsi 0x80..0x9F bytes via octal escapes
+    assert.equal(decodePdfLiteralString('\\214uvre \\212koda 2026\\2262027'), '\u0152uvre \u0160koda 2026\u20132027');
+
+    // Non-text array before Tj must not drop subsequent Tj text
+    const dashExtracted = extractTextFromContentStream('BT /F1 12 Tf [3 3] 0 d (AFTER-DASH) Tj ET');
+    assert.equal(dashExtracted.text, 'AFTER-DASH');
+  });
+
+  it('honestly handles visual-order RTL and missing-/ToUnicode custom-CID limitations without heuristic false positives', () => {
+    withTempDir((dir) => {
+      // 1. Visual-order Arabic (reversed glyph order in content stream: لاثم instead of مثال)
+      const identityCMap = [
+        '/CIDInit /ProcSet findresource begin 12 dict begin begincmap',
+        '1 begincodespacerange <0000> <FFFF> endcodespacerange',
+        '1 beginbfrange <0020> <FFFD> <0020> endbfrange',
+        'endcmap end end',
+      ].join('\n');
+      const visualReversed = '06440627062B0645'; // لاثم
+      const visualContent = `BT /F1 12 Tf 72 720 Td <${visualReversed}> Tj ET`;
+      const visualPdf = buildTestPdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>',
+        '<< /Type /Font /Subtype /Type0 /BaseFont /SyntheticArabic /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 6 0 R >>',
+        '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SyntheticArabic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>',
+        `<< /Length ${Buffer.byteLength(identityCMap, 'latin1')} >>\nstream\n${identityCMap}\nendstream`,
+        `<< /Length ${Buffer.byteLength(visualContent, 'latin1')} >>\nstream\n${visualContent}\nendstream`,
+      ]);
+      const visualPath = join(dir, 'visual-rtl.pdf');
+      writeFileSync(visualPath, visualPdf);
+
+      // Pure-JS intentionally does not reverse strings; documents limitation transparently
+      const pureVisualRes = runCli([
+        visualPath,
+        '--token',
+        DUMMY_ARABIC_BASE_TOKEN,
+        '--no-external',
+        '--format',
+        'json',
+      ]);
+      const pureVisualReport = JSON.parse(pureVisualRes.stdout);
+      assert.equal(pureVisualReport.engines.fallback_pure_js.matchedTokens.length, 0);
+      assert.ok(pureVisualReport.limitations.some((l) => /visual glyph order/i.test(l)));
+
+      // When external pdftotext is installed, Poppler layout BiDi reordering catches visual-order Arabic
+      const extVisualRes = runCli([visualPath, '--token', DUMMY_ARABIC_BASE_TOKEN, '--format', 'json']);
+      const extVisualReport = JSON.parse(extVisualRes.stdout);
+      if (extVisualReport.engines.external_pdftotext.status === 'VERIFIED') {
+        assert.equal(extVisualRes.status, 1);
+        assert.deepEqual(extVisualReport.engines.external_pdftotext.matchedTokens, [
+          DUMMY_ARABIC_BASE_TOKEN,
+        ]);
+      }
+
+      // 2. Custom-CID Type0 font with NO /ToUnicode CMap (arbitrary glyph IDs <000100020003>)
+      const noCmapContent = 'BT /F1 12 Tf 72 720 Td <000100020003> Tj ET';
+      const noCmapPdf = buildTestPdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>',
+        '<< /Type /Font /Subtype /Type0 /BaseFont /OpaqueSubset /Encoding /Identity-H /DescendantFonts [5 0 R] >>',
+        '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /OpaqueSubset /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>',
+        `<< /Length ${Buffer.byteLength(noCmapContent, 'latin1')} >>\nstream\n${noCmapContent}\nendstream`,
+      ]);
+      const noCmapPath = join(dir, 'no-tounicode-cid.pdf');
+      writeFileSync(noCmapPath, noCmapPdf);
+      const noCmapRes = runCli([
+        noCmapPath,
+        '--token',
+        DUMMY_CJK_CHINESE_TOKEN,
+        '--format',
+        'json',
+      ]);
+      const noCmapReport = JSON.parse(noCmapRes.stdout);
+      assert.equal(noCmapRes.status, 0);
+      assert.equal(noCmapReport.tokenChecks[0].status, 'CLEAN');
+      assert.ok(noCmapReport.limitations.some((l) => /\/ToUnicode/i.test(l)));
+    });
+  });
+});
+

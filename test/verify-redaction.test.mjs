@@ -33,7 +33,11 @@ import {
   STRIPPED_CODE_POINTS,
 } from '../lib/pdf-inspector.mjs';
 import { formatMarkdown } from '../lib/formatters.mjs';
-import { parsePdfdetachListOutput } from '../lib/external-engines.mjs';
+import {
+  extractPopplerBboxText,
+  parsePdfdetachListOutput,
+  runPdftotext,
+} from '../lib/external-engines.mjs';
 import {
   DUMMY_ACCENTED_NFC_TOKEN,
   DUMMY_ACCENTED_NFD_TOKEN,
@@ -1290,11 +1294,13 @@ describe('Multilingual (CJK, Arabic/RTL, Cyrillic, Accented Latin) & Split-Text-
       assert.equal(report.engines.external_pdftotext.matchedTokens.length, 3);
     }
 
-    // Benign non-matching Arabic token must PASS (exit 0)
+    // Benign non-matching Arabic tokens (including short Arabic word) must PASS (exit 0)
     const benignRes = runCli([
       MULTILINGUAL_ARABIC_RTL_PDF,
       '--token',
       DUMMY_ARABIC_BENIGN_TOKEN,
+      '--token',
+      '\u0643\u062A\u0627\u0628',
       '--format',
       'json',
     ]);
@@ -1526,6 +1532,161 @@ describe('Multilingual (CJK, Arabic/RTL, Cyrillic, Accented Latin) & Split-Text-
       assert.equal(noCmapReport.tokenChecks[0].status, 'CLEAN');
       assert.ok(noCmapReport.limitations.some((l) => /\/ToUnicode/i.test(l)));
     });
+  });
+
+  it('unit-tests Poppler -bbox -raw fallback and extractPopplerBboxText without reversal heuristics or metadata leakage', () => {
+    // 1. extractPopplerBboxText: ignores <head> metadata, single-pass XML unescaping, spacing/line/page handling
+    const sampleBboxHtml = [
+      '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">',
+      '<html xmlns="http://www.w3.org/1999/xhtml">',
+      '<head>',
+      '<title>HEAD-META-SECRET &lt;word&gt;IGNORED&lt;/word&gt;</title>',
+      '<meta name="Author" content="HEAD-AUTHOR-DECOY"/>',
+      '</head>',
+      '<body>',
+      '<doc>',
+      '  <page width="612.000000" height="792.000000">',
+      '    <word xMin="72.000000" yMin="41.000000" xMax="108.000000" yMax="53.000000">\u0645\u0644\u0641</word>',
+      '    <word xMin="120.000000" yMin="41.000000" xMax="156.000000" yMax="53.000000">\u0639\u0627\u0645</word>',
+      `    <word xMin="72.000000" yMin="63.000000" xMax="180.000000" yMax="75.000000">${DUMMY_ARABIC_CONTENT_TOKEN}</word>`,
+      '    <word xMin="72.000000" yMin="85.000000" xMax="132.000000" yMax="97.000000">\uFEED\uFE9B\uFEF4\uFED8\uFE94</word>',
+      '    <word xMin="72.000000" yMin="107.000000" xMax="120.000000" yMax="119.000000">A&amp;B&lt;C&gt;&quot;D&quot;&apos;E&apos;</word>',
+      '    <word xMin="120.000000" yMin="107.000000" xMax="156.000000" yMax="119.000000">&amp;lt;RAW</word>',
+      '  </page>',
+      '  <page width="612.000000" height="792.000000">',
+      '    <word xMin="72.000000" yMin="41.000000" xMax="120.000000" yMax="53.000000">PAGE2</word>',
+      '  </page>',
+      '</doc>',
+      '</body>',
+      '</html>',
+    ].join('\n');
+
+    const extracted = extractPopplerBboxText(sampleBboxHtml);
+    assert.equal(extracted.includes('HEAD-META-SECRET'), false);
+    assert.equal(extracted.includes('HEAD-AUTHOR-DECOY'), false);
+    assert.equal(extracted.includes('IGNORED'), false);
+    assert.equal(
+      extracted,
+      [
+        '\u0645\u0644\u0641 \u0639\u0627\u0645',
+        DUMMY_ARABIC_CONTENT_TOKEN,
+        '\uFEED\uFE9B\uFEF4\uFED8\uFE94',
+        'A&B<C>"D"\'E\'&lt;RAW',
+        'PAGE2',
+      ].join('\n')
+    );
+    assert.equal(extractPopplerBboxText(''), '');
+    assert.equal(extractPopplerBboxText('<html><head><title>NO-DOC</title></head></html>'), '');
+
+    // 2. Simulated Poppler 24.02.0: both -layout AND -raw call reorderText() and reverse Arabic runs,
+    //    while -bbox -raw emits TextWord::getText() in true content-stream order.
+    const popplerLayoutOut = [
+      '\u202B\u0645\u0627\u0639 \u0641\u0644\u0645\u202C',
+      '\u202B\u202A-2026\u202C\u0629\u064A\u0627\u063A\u0644\u0644\u202A-\u202C\u064A\u0631\u0633\u202C',
+      '\u202B\uFE94\uFED8\uFEF4\uFE9B\uFEED\u202C',
+      '\u202B\u2069\u202A\u2067ARABIC\u00AD-\u2060ISOLATE-88\u202C\u202C',
+    ].join('\n');
+    const popplerRawOut = [
+      '\u202B\u0641\u0644\u0645\u202C \u202B\u0645\u0627\u0639\u202C',
+      '\u202B-\u0629\u064A\u0627\u063A\u0644\u0644-\u064A\u0631\u0633\u202C2026',
+      '\u202B\uFE94\uFED8\uFEF4\uFE9B\uFEED\u202C',
+      '\u2067ARABIC\u00AD-\u2060ISOLATE-88\u2069',
+    ].join('\n');
+    const popplerBboxOut = [
+      '<html><head><title>HEAD-META-SECRET</title></head><body><doc><page width="612" height="792">',
+      '<word xMin="72" yMin="41" xMax="108" yMax="53">\u0645\u0644\u0641</word>',
+      '<word xMin="120" yMin="41" xMax="156" yMax="53">\u0639\u0627\u0645</word>',
+      `<word xMin="72" yMin="63" xMax="252" yMax="75">${DUMMY_ARABIC_CONTENT_TOKEN}</word>`,
+      '<word xMin="72" yMin="85" xMax="132" yMax="97">\uFEED\uFE9B\uFEF4\uFED8\uFE94</word>',
+      '<word xMin="72" yMin="107" xMax="240" yMax="119">\u2067ARABIC\u00AD-\u2060ISOLATE-88\u2069</word>',
+      '</page></doc></body></html>',
+    ].join('\n');
+
+    const popplerCalls = [];
+    const popplerSpawn = (cmd, args) => {
+      popplerCalls.push(args.join(' '));
+      if (args.includes('-v')) {
+        return {
+          status: 0,
+          stdout: '',
+          stderr:
+            'pdftotext version 24.02.0\nCopyright 2005-2024 The Poppler Developers - http://poppler.freedesktop.org\n',
+        };
+      }
+      if (args.includes('-bbox')) {
+        return { status: 0, stdout: Buffer.from(popplerBboxOut, 'utf8'), stderr: Buffer.alloc(0) };
+      }
+      if (args.includes('-raw')) {
+        return { status: 0, stdout: Buffer.from(popplerRawOut, 'utf8'), stderr: Buffer.alloc(0) };
+      }
+      return { status: 0, stdout: Buffer.from(popplerLayoutOut, 'utf8'), stderr: Buffer.alloc(0) };
+    };
+
+    const popplerLeakRes = runPdftotext('synthetic-arabic.pdf', {
+      tokens: [
+        DUMMY_ARABIC_CONTENT_TOKEN,
+        DUMMY_ARABIC_ISOLATE_TOKEN,
+        DUMMY_ARABIC_SHAPED_BASE_TOKEN,
+      ],
+      _spawnSync: popplerSpawn,
+    });
+    assert.equal(popplerLeakRes.status, 'VERIFIED');
+    assert.equal(popplerLeakRes.matchedTokens.length, 3);
+    assert.equal(popplerLeakRes.matchedTokens.includes(DUMMY_ARABIC_CONTENT_TOKEN), true);
+    assert.equal(popplerLeakRes.matchedTokens.includes(DUMMY_ARABIC_ISOLATE_TOKEN), true);
+    assert.equal(popplerLeakRes.matchedTokens.includes(DUMMY_ARABIC_SHAPED_BASE_TOKEN), true);
+    assert.equal(popplerCalls.some((c) => c.includes('-bbox -raw')), true);
+
+    // Benign Arabic + head metadata decoy must produce 0 matches under simulated Poppler
+    const popplerBenignRes = runPdftotext('synthetic-arabic.pdf', {
+      tokens: [DUMMY_ARABIC_BENIGN_TOKEN, '\u0643\u062A\u0627\u0628', 'HEAD-META-SECRET'],
+      _spawnSync: popplerSpawn,
+    });
+    assert.equal(popplerBenignRes.status, 'VERIFIED');
+    assert.deepEqual(popplerBenignRes.matchedTokens, []);
+
+    // 3. Simulated Xpdf 4.00: -raw succeeds in content-stream order, so -bbox -raw is skipped when matched
+    //    and safely ignored (exit 99) when benign tokens trigger the fallback check.
+    const xpdfRawOut = [
+      '\u0645\u0644\u0641 \u0639\u0627\u0645',
+      DUMMY_ARABIC_CONTENT_TOKEN,
+      '\uFEED\uFE9B\uFEF4\uFED8\uFE94',
+      '\u2067ARABIC\u00AD-\u2060ISOLATE-88\u2069',
+    ].join('\n');
+    const xpdfCalls = [];
+    const xpdfSpawn = (cmd, args) => {
+      xpdfCalls.push(args.join(' '));
+      if (args.includes('-v')) {
+        return { status: 99, stdout: '', stderr: 'pdftotext version 4.00\nCopyright 1996-2017 Glyph & Cog, LLC\n' };
+      }
+      if (args.includes('-bbox')) {
+        return { status: 99, stdout: Buffer.alloc(0), stderr: Buffer.from('pdftotext version 4.00\n', 'utf8') };
+      }
+      if (args.includes('-raw')) {
+        return { status: 0, stdout: Buffer.from(xpdfRawOut, 'utf8'), stderr: Buffer.alloc(0) };
+      }
+      return { status: 0, stdout: Buffer.from(popplerLayoutOut, 'utf8'), stderr: Buffer.alloc(0) };
+    };
+
+    const xpdfLeakRes = runPdftotext('synthetic-arabic.pdf', {
+      tokens: [
+        DUMMY_ARABIC_CONTENT_TOKEN,
+        DUMMY_ARABIC_ISOLATE_TOKEN,
+        DUMMY_ARABIC_SHAPED_BASE_TOKEN,
+      ],
+      _spawnSync: xpdfSpawn,
+    });
+    assert.equal(xpdfLeakRes.status, 'VERIFIED');
+    assert.equal(xpdfLeakRes.matchedTokens.length, 3);
+    assert.equal(xpdfCalls.some((c) => c.includes('-bbox')), false);
+
+    const xpdfBenignRes = runPdftotext('synthetic-arabic.pdf', {
+      tokens: [DUMMY_ARABIC_BENIGN_TOKEN],
+      _spawnSync: xpdfSpawn,
+    });
+    assert.equal(xpdfBenignRes.status, 'VERIFIED');
+    assert.deepEqual(xpdfBenignRes.matchedTokens, []);
+    assert.equal(xpdfBenignRes.error, null);
   });
 });
 

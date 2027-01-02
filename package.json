@@ -1,12 +1,19 @@
 {
   "name": "pdf-redaction-verifier",
-  "version": "1.1.0",
+  "version": "1.2.2",
   "description": "Independent, zero-dependency MIT-licensed PDF redaction verification harness using pdftotext, qpdf, and pure-JS structural inspection.",
   "type": "module",
   "license": "MIT",
   "bin": {
-    "verify-redaction": "./verify-redaction.mjs"
+    "verify-redaction": "./verify-redaction.mjs",
+    "pdf-redaction-verifier": "./verify-redaction.mjs"
   },
+  "files": [
+    "verify-redaction.mjs",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=20.0.0"
   },

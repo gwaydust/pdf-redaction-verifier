@@ -26,8 +26,8 @@ import { runPdfdetach, runPdftotext, runQpdf } from './lib/external-engines.mjs'
 import { formatJson, formatMarkdown, formatTerminal } from './lib/formatters.mjs';
 
 export const TOOL_NAME = 'pdf-redaction-verifier';
-export const TOOL_VERSION = '1.1.0';
-export const SCHEMA_VERSION = '1.1.0';
+export const TOOL_VERSION = '1.2.2';
+export const SCHEMA_VERSION = '1.2.2';
 
 const LIMITATIONS = [
   'This harness verifies extractable text layers, decompressed PDF streams, incremental revisions, attachments, optional content layers, annotations, and metadata — it does NOT perform OCR or visual pixel inspection.',

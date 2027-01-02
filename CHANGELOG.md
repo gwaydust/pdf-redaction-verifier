@@ -7,7 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Changed
 
-- Bumped `package.json` version from `1.1.0` to `1.2.2` (tags `v1.2.0` and `v1.2.1` were created while `package.json` still declared `1.1.0`). The CLI `--version` string and JSON report `tool.version` remain `1.1.0` in this release.
+- Bumped `package.json` version from `1.1.0` to `1.2.2` (tags `v1.2.0` and `v1.2.1` were created while `package.json` still declared `1.1.0`).
+- Updated `verify-redaction.mjs` so CLI `--version`, JSON report `tool.version`, and report `schemaVersion` all report `1.2.2` consistently with `package.json`; synchronized test expectations.
 - Added a `files` allowlist to `package.json` so `npm pack` ships only `verify-redaction.mjs`, `lib/`, `README.md`, `LICENSE`, and `package.json` — not `fixtures/`, `test/`, `scripts/`, or `.github/`.
 - Added a `pdf-redaction-verifier` binary alias alongside `verify-redaction` (both point to `verify-redaction.mjs`) so `npx -y pdf-redaction-verifier <file.pdf>` resolves the package-name command.
 - Added a concise `CHANGELOG.md`.

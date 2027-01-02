@@ -953,10 +953,16 @@ describe('v1.1.0 Community Hardening — Incremental Saves, Attachments, OCG, NF
     assert.equal(passReport.verdict, 'PASS');
   });
 
-  it('reports version 1.1.0 via --version', () => {
+  it('reports version 1.2.2 via --version and JSON tool.version/schemaVersion', () => {
     const res = runCli(['--version']);
     assert.equal(res.status, 0);
-    assert.equal(res.stdout.trim(), 'pdf-redaction-verifier 1.1.0');
+    assert.equal(res.stdout.trim(), 'pdf-redaction-verifier 1.2.2');
+
+    const jsonRes = runCli([FLATTENED_PDF, '--tokens-file', TOKENS_JSON, '--format', 'json']);
+    assert.equal(jsonRes.status, 0);
+    const report = JSON.parse(jsonRes.stdout);
+    assert.equal(report.tool.version, '1.2.2');
+    assert.equal(report.schemaVersion, '1.2.2');
   });
 
   it('resists stream-token comment & multi-line literal string spoofing in incremental saves and FlateDecode streams (PoC 1 & PoC 2)', () => {
@@ -1176,7 +1182,7 @@ describe('v1.1.0 Community Hardening — Incremental Saves, Attachments, OCG, NF
       exitCode: 1,
       timestamp: '2026-01-01T00:00:00.000Z',
       summary: 'FAIL: embedded attachment(s) detected.',
-      tool: { name: 'pdf-redaction-verifier', version: '1.1.0', license: 'MIT' },
+      tool: { name: 'pdf-redaction-verifier', version: '1.2.2', license: 'MIT' },
       file: { basename: 'test.pdf', bytes: 100, sha256: '0'.repeat(64) },
       policy: {
         strict: false,
